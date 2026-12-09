@@ -1,0 +1,35 @@
+# ============================================================
+# 本仓库只发布「RAG 网站」相关代码：默认忽略一切，再白名单放行
+# ============================================================
+/*
+
+!/.gitignore
+!/README.md
+!/.env.example
+!/requirements.txt
+!/start_demo.ps1
+!/backend/
+!/frontend/
+!/docs/
+
+# ---- 目录内仍要排除的非代码 ----
+__pycache__/
+*.py[cod]
+node_modules/
+dist/
+frontend/public/
+frontend/ui-backup-*/
+*.bak*
+*.patched
+*.orig
+_*
+*.log
+*.pid
+*.tmp
+
+# ---- 密钥：只放行占位符模板 ----
+.env
+.env.*
+!.env.example
+*.key
+*.pem

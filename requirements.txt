@@ -1,0 +1,21 @@
+﻿streamlit
+pandas
+python-dotenv
+langchain
+langchain-community
+langchain-text-splitters
+langchain-huggingface
+langchain-chroma
+langchain-deepseek
+langchain-openai
+chromadb
+sentence-transformers
+pymupdf
+docx2txt
+dashscope
+zhipuai
+rapidocr-onnxruntime==1.2.3
+onnxruntime==1.30.0
+opencv-python==5.1.0.95
+# Redis 5.x 不支持 RESP3，客户端必须 protocol=2（见 backend/redis_cache.py）
+redis==8.2.0

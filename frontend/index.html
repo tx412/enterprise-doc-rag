@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="企业文档问答 Agent —— 两阶段检索（向量召回 + cross-encoder 精排）+ 多轮查询改写的 RAG 演示前端" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f4f7fb" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b1018" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='6' fill='/%236d3fe0'/><path d='M7 6.5h6.5a2.5 2.5 0 0 1 2.5 2.5v8.5H9.5A2.5 2.5 0 0 1 7 15z' fill='none' stroke='white' stroke-width='1.6' stroke-linejoin='round'/><path d='M7 6.5v9' stroke='white' stroke-width='1.6'/></svg>" />
+    <title>企业文档问答 Agent</title>
+    <script>
+      // 首屏前决定主题，避免深色模式闪白
+      (function () {
+        var saved = null
+        try { saved = localStorage.getItem('mimir-theme') } catch (e) {}
+        var theme = saved || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        document.documentElement.dataset.theme = theme
+      })()
+    </script>
+    <style>
+      html { background: var(--background, #f4f7fb); }
+      html[data-theme='dark'] { background: #0b1018; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

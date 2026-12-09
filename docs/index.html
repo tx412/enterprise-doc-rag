@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>企业文档 RAG · 项目主页</title>
+<style>
+:root{--bg:#f5f6f8;--fg:#16181d;--mut:#5c6674;--card:#fff;--line:#e3e6ea;--ac:#2f6df6;--ok:#0b8f6a}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--fg:#e8ebf0;--mut:#98a2b3;--card:#161a21;--line:#242a34;--ac:#6ea0ff;--ok:#3ecf9e}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
+font:15px/1.75 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:940px;margin:0 auto;padding:46px 20px 70px}
+h1{font-size:30px;margin:0 0 8px}h2{font-size:17px;margin:34px 0 12px}
+.lead{color:var(--mut);margin:0 0 22px;font-size:16px}
+.btns a{display:inline-block;margin:0 10px 10px 0;padding:9px 16px;border-radius:9px;
+background:var(--ac);color:#fff;text-decoration:none;font-weight:600}
+.btns a.g{background:transparent;color:var(--ac);border:1px solid var(--ac)}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(268px,1fr))}
+.c{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.c b{display:block;font-size:20px;color:var(--ok);font-variant-numeric:tabular-nums}
+.c span{color:var(--mut);font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:14px;background:var(--card);
+border:1px solid var(--line);border-radius:12px;overflow:hidden}
+th,td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mut);font-weight:600;font-size:13px}
+tr:last-child td{border-bottom:none}
+code{background:rgba(127,127,127,.15);padding:1px 6px;border-radius:4px;
+font-family:ui-monospace,Consolas,monospace;font-size:13px}
+pre{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;overflow:auto;font-size:13px}
+.note{margin-top:30px;border-left:3px solid var(--ok);background:var(--card);border-radius:0 10px 10px 0;
+padding:12px 16px;color:var(--mut);font-size:13.5px}
+.note b{color:var(--fg)}
+.foot{margin-top:34px;color:var(--mut);font-size:12.5px}
+</style>
+</head>
+<body><div class="wrap">
+<h1>企业文档 RAG</h1>
+<p class="lead">私有文档问答网站：五类格式入库 · 扫描件 OCR 门控 · 两阶段检索 · 三层缓存 · 真异步并发。每个技术选型都由实测数据决定。</p>
+<div class="btns">
+<a href="https://github.com/tx412/enterprise-doc-rag">仓库源码</a>
+<a class="g" href="https://github.com/tx412/enterprise-doc-rag#readme">README / 全部数字</a>
+</div>
+
+<h2>核心数字</h2>
+<div class="grid">
+<div class="c"><b>0.658 → 0.974</b><span>MRR@5，26 题；向量 top20 → cross-encoder 精排，符号检验 10 好 / 0 差，p=0.0020</span></div>
+<div class="c"><b>0.000 → 1.000</b><span>扫描件 recall@5，12 页零文字层 PDF，且与文字层逐题名次完全一致</span></div>
+<div class="c"><b>876 倍</b><span>事件循环滞后 9,811.7 ms → 11.2 ms（伪异步修复），4 路并发墙钟 1.47 倍</span></div>
+<div class="c"><b>10.6 倍</b><span>整段解析 96.0 s → 9.1 s，按页「图片 hash → 文本」三层缓存</span></div>
+<div class="c"><b>155 倍</b><span>精排代价：纯向量 14.9 ms/次 vs 加精排 2,304.6 ms/次 → 精排只扫候选池</span></div>
+<div class="c"><b>77.1% → 15.0%</b><span>中文句中切断率，固定 size=200 vs 段落边界重排</span></div>
+</div>
+
+<h2>链路</h2>
+<pre>上传 md/txt/pdf/docx/json
+  → 格式解析（保留页码）
+  → 门控判定：文字层 &lt;30 字 且 最大位图 ≥15% 版面 → 渲染 96 DPI + PP-OCRv3（4 线程）
+  → 行序重建（分栏排序 + 页眉页脚剥离）
+  → 自适应切块（按格式选 size/overlap）
+  → 向量召回 top20（bge-small-zh-v1.5，encode 512 维）+ jieba 关键词混排
+  → cross-encoder 精排 top3
+  → DeepSeek 生成 + 页码溯源
+缓存：L1 内存 → L2 Redis → L3 磁盘；并发：ainvoke + asyncio.to_thread + Semaphore 准入闸</pre>
+
+<h2>接口</h2>
+<table>
+<tr><th>方法</th><th>路径</th><th>作用</th></tr>
+<tr><td>POST</td><td><code>/api/upload</code></td><td>解析入库，返回块数 / 选中的 size / OCR 统计</td></tr>
+<tr><td>POST</td><td><code>/api/chat</code></td><td>问答：查询改写 → 召回 → 精排 → 生成</td></tr>
+<tr><td>GET</td><td><code>/api/health</code></td><td>依赖与开关状态（OCR / Redis / 模型）</td></tr>
+<tr><td>GET</td><td><code>/api/timings</code></td><td>分段延迟：召回 23.5 / 精排 2,452 / 生成 1,943 ms</td></tr>
+<tr><td>GET</td><td><code>/api/loop_lag</code></td><td>事件循环滞后观测（并发是否被拖死的探针）</td></tr>
+</table>
+
+<h2>本地跑起来</h2>
+<pre>pip install -r requirements.txt
+cp .env.example .env            # 填 DEEPSEEK_API_KEY / TAVILY_API_KEY
+python -m uvicorn backend.main:app --port 8000
+cd frontend &amp;&amp; npm install &amp;&amp; npm run dev   # http://127.0.0.1:5173</pre>
+
+<div class="note"><b>关于公开性与遗留问题</b><br>
+① 语料原文（公司制度 PDF、扫描件）、评测脚本与结果 JSON、个人简历与学习笔记都<b>不随包发布</b>——结果 JSON 里单份 OCR 抽取件含 23,777 个连续汉字，等于重发原文。
+② 这是源码仓库，问答服务需要本地启动，本站不提供在线 demo。
+③ 已知局限：图内 OCR 收益未实测（0 页命中）、拍照件只用 11 个合成退化变体、样本量 10/26 题没有置信区间、单请求延迟反而 +49%（异步解决排队不解决算力）。</div>
+
+<p class="foot">FastAPI · LangChain · Chroma · bge-small-zh-v1.5 · bge-reranker · RapidOCR · Redis · React + Vite</p>
+</div></body></html>
