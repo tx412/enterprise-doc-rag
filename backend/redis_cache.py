@@ -17,6 +17,7 @@
 一律降级走磁盘并隔 PROBE_INTERVAL 秒重试探测，绝不让上传或问答接口因为缓存报错。
 """
 
+import asyncio
 import json
 import os
 import threading
@@ -93,10 +94,14 @@ class CacheStore(object):
         self.ns = {"page": REDIS_PREFIX + ":ocr:", "ans": REDIS_PREFIX + ":ans:",
                    "counters": REDIS_PREFIX + ":counters", "timing": REDIS_PREFIX + ":timing",
                    "state": REDIS_PREFIX + ":state"}
-        self._local_counters = {"hits": 0, "misses": 0, "saved_ms": 0.0, "fetch_ms": 0.0}
+        self._local_counters = {"hits": 0, "misses": 0, "saved_ms": 0.0, "fetch_ms": 0.0,
+                                "ans_hits": 0, "ans_misses": 0, "ans_saved_ms": 0.0,
+                                "ans_l1": 0, "ans_l2": 0}
         self._local_timing = []
         self._timings = 0
         self._timeouts = 0
+        self._offloads = 0        # 从事件循环挪到线程里执行的次数
+        self._offload_ms = 0.0    # 这些调用在线程池里累计花了多久
 
     # ── 连接：惰性 + 失败退避 + 永不抛异常 ─────────────────────────────
     def client(self):
@@ -207,7 +212,9 @@ class CacheStore(object):
 
     # ── 计数器：跨进程聚合，不再各算各的 ────────────────────────────
     def counters_reset(self):
-        self._local_counters = {"hits": 0, "misses": 0, "saved_ms": 0.0, "fetch_ms": 0.0}
+        self._local_counters = {"hits": 0, "misses": 0, "saved_ms": 0.0, "fetch_ms": 0.0,
+                                "ans_hits": 0, "ans_misses": 0, "ans_saved_ms": 0.0,
+                                "ans_l1": 0, "ans_l2": 0}
         c = self.client()
         if c is None:
             return
@@ -223,11 +230,14 @@ class CacheStore(object):
         if c is None:
             return
         try:
+            # HINCRBY + EXPIRE 合成一次 pipeline：原本是 2 个 RTT，OCR 每命中一页要打 3 个字段 = 6 次往返
+            p = c.pipeline(transaction=False)
             if isinstance(delta, float):
-                c.hincrbyfloat(self.ns["counters"], field, delta)
+                p.hincrbyfloat(self.ns["counters"], field, delta)
             else:
-                c.hincrby(self.ns["counters"], field, int(delta))
-            c.expire(self.ns["counters"], STATS_TTL)
+                p.hincrby(self.ns["counters"], field, int(delta))
+            p.expire(self.ns["counters"], STATS_TTL)
+            p.execute()
         except Exception as e:
             self._fail(e, "counters_add")
 
@@ -241,9 +251,9 @@ class CacheStore(object):
                     k = k.decode("utf-8") if isinstance(k, bytes) else k
                     v = v.decode("utf-8") if isinstance(v, bytes) else v
                     out[k] = float(v)
-                for k in ("hits", "misses"):
+                for k in ("hits", "misses", "ans_hits", "ans_misses", "ans_l1", "ans_l2"):
                     out[k] = int(out.get(k, 0))
-                for k in ("saved_ms", "fetch_ms"):
+                for k in ("saved_ms", "fetch_ms", "ans_saved_ms"):
                     out[k] = round(float(out.get(k, 0.0)), 1)
                 return out
             except Exception as e:
@@ -295,12 +305,59 @@ class CacheStore(object):
                 self._fail(e, "timing_len")
         return len(self._local_timing)
 
+    # ── 异步入口：把同步 Redis 调用挪出事件循环 ──────────────────────
+    # 为什么必须有：redis-py 用的是同步客户端，在协程里直接调 = 占住事件循环，
+    # 最坏一阻塞就是 socket_timeout 的 250 ms。改前实测：16 并发狂打 /api/health
+    # （每请求 3 个 Redis 往返 + 1 次缓存目录遍历）客户端 p50=185.8 ms、
+    # loop_lag max=98.2 ms。卸载到线程池后 Redis 该花的钱照花，但不再拖累别的请求。
+    async def _ao(self, fn, *args, **kw):
+        self._offloads += 1
+        t0 = time.perf_counter()
+        try:
+            return await asyncio.to_thread(fn, *args, **kw)
+        finally:
+            self._offload_ms += (time.perf_counter() - t0) * 1000.0
+
+    async def apage_get(self, key):
+        return await self._ao(self.page_get, key)
+
+    async def apage_put(self, key, value):
+        return await self._ao(self.page_put, key, value)
+
+    async def aanswer_get(self, key):
+        return await self._ao(self.answer_get, key)
+
+    async def aanswer_put(self, key, value):
+        return await self._ao(self.answer_put, key, value)
+
+    async def acounters_read(self):
+        return await self._ao(self.counters_read)
+
+    async def acounters_add(self, field, delta):
+        return await self._ao(self.counters_add, field, delta)
+
+    async def atiming_append(self, row, cap):
+        return await self._ao(self.timing_append, row, cap)
+
+    async def atiming_rows(self, cap):
+        return await self._ao(self.timing_rows, cap)
+
+    async def atiming_len(self):
+        return await self._ao(self.timing_len)
+
+    async def asnapshot(self):
+        return await self._ao(self.snapshot)
+
     # ── 元数据快照（给 /api/health 和前端显示）───────────────────────
     def snapshot(self):
         out = {"enabled": bool(REDIS_ENABLED), "url": REDIS_URL, "prefix": REDIS_PREFIX,
                "state": self.state, "err": self.err, "version": self.server_version,
                "timeout_ms": round(REDIS_TIMEOUT * 1000.0, 1),
-               "l1_pages": self.pages.snapshot(), "l1_answers": self.answers.snapshot()}
+               "l1_pages": self.pages.snapshot(), "l1_answers": self.answers.snapshot(),
+               "offloads": self._offloads,
+               "offload_ms": round(self._offload_ms, 1),
+               "avg_offload_ms": round(self._offload_ms / self._offloads, 3) if self._offloads else 0.0,
+               "l2_timeout_ms": round(REDIS_TIMEOUT * 1000.0, 1)}
         c = self.client()
         if c is not None:
             try:

@@ -39,7 +39,9 @@ padding:12px 16px;color:var(--mut);font-size:13.5px}
 <div class="btns">
 <a href="https://github.com/tx412/enterprise-doc-rag">仓库源码</a>
 <a class="g" href="https://github.com/tx412/enterprise-doc-rag#readme">README / 全部数字</a>
+<a id="demo-btn" href="#" style="display:none">进入在线演示 →</a>
 </div>
+<p id="demo-status" class="lead" style="margin:-8px 0 0;font-size:13.5px">正在检测在线演示…</p>
 
 <h2>核心数字</h2>
 <div class="grid">
@@ -49,6 +51,7 @@ padding:12px 16px;color:var(--mut);font-size:13.5px}
 <div class="c"><b>10.6 倍</b><span>整段解析 96.0 s → 9.1 s，按页「图片 hash → 文本」三层缓存</span></div>
 <div class="c"><b>155 倍</b><span>精排代价：纯向量 14.9 ms/次 vs 加精排 2,304.6 ms/次 → 精排只扫候选池</span></div>
 <div class="c"><b>77.1% → 15.0%</b><span>中文句中切断率，固定 size=200 vs 段落边界重排</span></div>
+<div class="c"><b>8.5 倍 / 1880 倍</b><span>Redis 缓存 + 等待异步化：<code>/api/health</code> 16 并发 81.7 → 695.8 req/s（p50 185.8 → 20.9 ms，循环滞后 max 98.2 → 6.9 ms）；重复提问 1,879.9 → 1.0 ms</span></div>
 </div>
 
 <h2>链路</h2>
@@ -80,8 +83,24 @@ cd frontend &amp;&amp; npm install &amp;&amp; npm run dev   # http://127.0.0.1:5
 
 <div class="note"><b>关于公开性与遗留问题</b><br>
 ① 语料原文（公司制度 PDF、扫描件）、评测脚本与结果 JSON、个人简历与学习笔记都<b>不随包发布</b>——结果 JSON 里单份 OCR 抽取件含 23,777 个连续汉字，等于重发原文。
-② 这是源码仓库，问答服务需要本地启动，本站不提供在线 demo。
+② 本站提供<b>只读在线演示</b>（按钮在上方）：演示语料是一份<b>虚构</b>的《示例员工手册》，知识库锁定（访客上传一律 403）、问答上限 300 次（缓存命中不计额度）。它跑在我自己的电脑上，经 Cloudflare 临时隧道暴露，<b>隧道地址每次重启都会变、电脑关机就下线</b>——永久方案是 Hugging Face Spaces 或 Render（需要 ≥2 GB 内存，因为 bge 向量模型 + cross-encoder 精排模型要常驻）。
 ③ 已知局限：图内 OCR 收益未实测（0 页命中）、拍照件只用 11 个合成退化变体、样本量 10/26 题没有置信区间、单请求延迟反而 +49%（异步解决排队不解决算力）。</div>
 
 <p class="foot">FastAPI · LangChain · Chroma · bge-small-zh-v1.5 · bge-reranker · RapidOCR · Redis · React + Vite</p>
+<script>
+(function () {
+  var btn = document.getElementById('demo-btn');
+  var st = document.getElementById('demo-status');
+  fetch('demo.json?ts=' + Date.now(), { cache: 'no-store' })
+    .then(function (r) { return r.ok ? r.json() : Promise.reject(new Error('http ' + r.status)); })
+    .then(function (d) {
+      if (!d || !d.url) { return Promise.reject(new Error('no url')); }
+      btn.href = d.url;
+      btn.style.display = 'inline-block';
+      st.innerHTML = '在线演示：<code>' + d.url + '</code>　只读问答 · 语料为虚构示例手册 · 问答上限 300 次（缓存命中不计）。'
+        + '服务跑在本机并经 Cloudflare 临时隧道，地址每次重启会变、关机即下线。最近一次发布：' + (d.updated || '—');
+    })
+    .catch(function () { st.textContent = '在线演示当前不在线：本机服务或隧道未运行（跑 ./publish_demo.ps1 重新发布）。'; });
+})();
+</script>
 </div></body></html>

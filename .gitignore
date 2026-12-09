@@ -8,6 +8,7 @@
 !/.env.example
 !/requirements.txt
 !/start_demo.ps1
+!/publish_demo.ps1
 !/backend/
 !/frontend/
 !/docs/
@@ -17,6 +18,7 @@ __pycache__/
 *.py[cod]
 node_modules/
 dist/
+dist_demo/
 frontend/public/
 frontend/ui-backup-*/
 *.bak*

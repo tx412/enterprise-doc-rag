@@ -244,6 +244,8 @@ export default function App() {
             elapsedMs: Date.now() - startedAt,
             timings: data.timings || null,
             queueWaitMs: data.queue_wait_ms ?? null,
+            cached: Boolean(data.cached),
+            cacheTier: data.cache || null,
           },
         ])
       } catch (err) {

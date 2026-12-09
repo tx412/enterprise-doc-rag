@@ -995,6 +995,10 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 2px s
 .elapsed.warn {
   color: var(--warn, #b45309);
 }
+.elapsed.ok {
+  color: var(--success);
+  font-weight: 600;
+}
 @media (max-width: 1180px) {
   .rt-grid {
     grid-template-columns: repeat(2, 1fr);

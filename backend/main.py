@@ -189,6 +189,9 @@ class ChatRequest(BaseModel):
     top_k: int = 3
     chunk_size: int = 200
     history: list[dict] = []   # 最近几轮对话 [{role, content}, ...]，用于查询改写
+    # 评测/A-B 专用：跳过答案缓存。重复问题的耗时测量一旦被缓存抄近路，
+    # p50/p95 就不再代表真实推理（rag_api_ab*.py / bench_async_ab2.py 全部传 True）。
+    no_cache: bool = False
 
 
 # ── 幻灯片版式 PDF 的版式修复 ────────────────────────────────────────
@@ -360,18 +363,34 @@ def _ocr_cache_path(key: str) -> str:
     return os.path.join(OCR_CACHE_DIR, key + ".json")
 
 
-def _ocr_cache_count() -> tuple[int, int]:
-    """现量缓存目录：(条目数, 字节数)。目录不存在返回 (0, 0)。"""
+_OCR_COUNT_CACHE = {"n": None, "b": 0, "ts": 0.0}
+OCR_COUNT_TTL = float(os.environ.get("RAG_OCR_COUNT_TTL", "5"))
+
+
+def _ocr_cache_count(force: bool = False) -> tuple[int, int]:
+    """缓存目录的 (条目数, 字节数)。目录不存在返回 (0, 0)。
+
+    为什么要加 TTL：这里原本是 listdir + 逐个 getsize，实测条目 10 -> 4000 时
+    0.241 ms -> 383.526 ms；38 条时 1.487 ms。而 /api/health 每刷新一次就要在
+    事件循环里跑一遍它。现在 5 秒内复用上一次结果，写缓存时增量维护计数，
+    只有真要做 LRU 淘汰才 force=True 去实地数。
+    """
+    now = time.time()
+    c = _OCR_COUNT_CACHE
+    if not force and c["n"] is not None and (now - c["ts"]) < OCR_COUNT_TTL:
+        return c["n"], c["b"]
     try:
-        files = [n for n in os.listdir(OCR_CACHE_DIR) if n.endswith(".json")]
+        files = [x for x in os.listdir(OCR_CACHE_DIR) if x.endswith(".json")]
     except Exception:
+        c.update(n=0, b=0, ts=now)
         return 0, 0
     total = 0
-    for n in files:
+    for x in files:
         try:
-            total += os.path.getsize(os.path.join(OCR_CACHE_DIR, n))
+            total += os.path.getsize(os.path.join(OCR_CACHE_DIR, x))
         except Exception:
             pass
+    c.update(n=len(files), b=total, ts=now)
     return len(files), total
 
 
@@ -433,8 +452,15 @@ def _ocr_cache_put(key: str, rows, ms: float, w: int, h: int) -> None:
         os.replace(dst + ".tmp", dst)
         if _CACHE is not None:      # 进 Redis：进程重启 / 换 worker 之后照样命中
             _CACHE.page_put(key, payload)
-        n, _b = _ocr_cache_count()
-        if n > OCR_CACHE_MAX:
+        # 增量维护计数：写 1 个文件不该付一次全目录遍历
+        _OCR_COUNT_CACHE["n"] = (_OCR_COUNT_CACHE["n"] or 0) + 1
+        try:
+            _OCR_COUNT_CACHE["b"] = (_OCR_COUNT_CACHE["b"] or 0) + os.path.getsize(dst)
+        except Exception:
+            pass
+        _OCR_COUNT_CACHE["ts"] = time.time()
+        if _OCR_COUNT_CACHE["n"] > OCR_CACHE_MAX:
+            n, _b = _ocr_cache_count(force=True)
             entries = sorted((os.path.getmtime(os.path.join(OCR_CACHE_DIR, x)),
                               os.path.join(OCR_CACHE_DIR, x))
                              for x in os.listdir(OCR_CACHE_DIR) if x.endswith(".json"))
@@ -801,17 +827,29 @@ def _apply_ocr(path: str, docs, out: dict = None) -> dict:
     return finish()
 
 
-def _ocr_status() -> dict:
-    """给 /api/health 和 /api/upload 用的引擎状态（不触发加载）。"""
+def _ocr_status(count_entries: int = None, redis_snap: dict = None) -> dict:
+    """给 /api/health 和 /api/upload 用的引擎状态（不触发加载）。
+
+    传了 count_entries / redis_snap 就完全不碰磁盘和网络：异步路径请用 _ocr_status_a()，
+    不要在事件循环里数目录、不要在协程里做同步 Redis 往返。
+    """
     return {"engine": OCR_NAME, "enabled": bool(OCR_ENABLE), "ready": bool(_OCR_ENGINE["obj"]),
             "tried": bool(_OCR_ENGINE["tried"]), "load_ms": _OCR_ENGINE["load_ms"],
             "err": _OCR_ENGINE["err"], "dpi": OCR_DPI, "threads": OCR_THREADS,
             "min_text_chars": OCR_MIN_TEXT_CHARS, "img_min_area": OCR_IMG_MIN_AREA,
             "reorder": _ocr_reading_order is not None, "order_tilt_enabled": bool(OCR_ORDER_TILT),
             "cache_enabled": bool(OCR_CACHE_ENABLE), "cache_dir": OCR_CACHE_DIR,
-            "cache_entries": _ocr_cache_count()[0],
+            "cache_entries": (_ocr_cache_count()[0] if count_entries is None else count_entries),
             "cache_tiers": (["L1", "L2", "L3"] if _CACHE is not None else ["L1", "L3"]),
-            "redis": _CACHE.snapshot() if _CACHE is not None else {"enabled": False}}
+            "redis": (redis_snap if redis_snap is not None
+                      else (_CACHE.snapshot() if _CACHE is not None else {"enabled": False}))}
+
+
+async def _ocr_status_a() -> dict:
+    """异步版引擎状态：数目录 + Redis 往返全部挪到线程里，事件循环一毫秒都不占。"""
+    n, _b = await asyncio.to_thread(_ocr_cache_count)
+    snap = await _CACHE.asnapshot() if _CACHE is not None else {"enabled": False}
+    return _ocr_status(count_entries=n, redis_snap=snap)
 
 
 def _load_file(filename: str, raw: bytes, stats_out: dict = None) -> list[Document]:
@@ -962,10 +1000,12 @@ def _build_suggestions(headings: list[dict]) -> dict:
     return {"source": source, "items": items}
 
 
-@app.post("/api/upload")
-async def upload(file: UploadFile = File(...), chunk_size: str = Form("auto")):
-    raw = await file.read()
-    filename = _clean_filename(file.filename)
+async def _ingest_document(filename: str, raw: bytes, chunk_size: str = "auto") -> dict:
+    """解析 -> 切块 -> 建索引 -> 切 _state 的唯一入口。
+
+    公开演示实例（RAG_PUBLIC_DEMO=on）封了 /api/upload，而向量库又是内存 Chroma（重启即空），
+    所以演示语料必须在 startup 里走这同一条路径预置进来 —— 键、切块参数、统计口径和真实上传完全一致。
+    """
     size, mode = _pick_chunk_size(filename, chunk_size)
     fmt = _format_of(filename)
     # 解析 / OCR / 切块 / encode 全是同步重活（扫描件冷跑实测 ~92 s），
@@ -1014,8 +1054,17 @@ async def upload(file: UploadFile = File(...), chunk_size: str = Form("auto")):
     return {"filename": filename, "chunks": len(chunks), "pages": _state["pages"],
             "format": fmt, "chunk_size": size, "chunk_mode": mode,
             "chunk_note": CHUNK_SIZE_NOTE_BY_FORMAT[fmt],
-            "ocr": _state["ocr"], "ocr_status": _ocr_status(),
+            "ocr": _state["ocr"], "ocr_status": await _ocr_status_a(),
             "suggestions": _build_suggestions(_state["headings"])}
+
+
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...), chunk_size: str = Form("auto")):
+    if PUBLIC_DEMO:
+        raise HTTPException(status_code=403, detail="演示实例为只读：知识库已锁定，不支持上传替换。")
+    raw = await file.read()
+    filename = _clean_filename(file.filename)
+    return await _ingest_document(_clean_filename(file.filename), raw, chunk_size)
 
 
 # ── 分段耗时埋点：回答「慢在哪一段」，不再靠离线推算 ─────────────────
@@ -1036,12 +1085,13 @@ def _percentile(vals, q):
     return round(s[idx], 1)
 
 
-def _record_timing(**kw):
+async def _record_timing(**kw):
     row = {}
     for k, v in kw.items():
         row[k] = round(v, 1) if k.endswith("_ms") else v
     if _CACHE is not None:
-        _CACHE.timing_append(row, TIMING_LOG_MAX)   # 失败会自动退回下面的本进程 list，不抛
+        # LPUSH+LTRIM+EXPIRE 走 pipeline 并挪出事件循环；失败自动退回下面的本进程 list
+        await _CACHE.atiming_append(row, TIMING_LOG_MAX)
     _timing_log.append(row)
     if len(_timing_log) > TIMING_LOG_MAX:
         del _timing_log[:-TIMING_LOG_MAX]
@@ -1049,18 +1099,18 @@ def _record_timing(**kw):
     return row
 
 
-def _timing_rows():
+async def _timing_rows():
     """读全量（上限 TIMING_LOG_MAX）计时行：Redis 优先，退回本进程 list。"""
     if _CACHE is not None:
-        rows = _CACHE.timing_rows(TIMING_LOG_MAX)
+        rows = await _CACHE.atiming_rows(TIMING_LOG_MAX)
         if rows:
             return rows
     return list(_timing_log)
 
 
-def _last_timing():
+async def _last_timing():
     if _CACHE is not None:
-        rows = _CACHE.timing_rows(1)
+        rows = await _CACHE.atiming_rows(1)
         if rows:
             return rows[0]
     return _timing_log[-1] if _timing_log else {}
@@ -1154,6 +1204,20 @@ async def _run_cpu(fn, *args, **kw):
 # → 4 并发 8.6 s → 6 并发 13.4 s）。所以这里主动限流：超过 MAX_CHATS 就排队，
 # 并把"排了多久"记下来 —— 慢要慢得可解释，而不是让调用方自己猜。
 MAX_CHATS = int(os.environ.get("RAG_MAX_CHATS", "3"))
+
+# 公开演示模式（RAG_PUBLIC_DEMO=on）：只读问答。
+# 两个动机：① 本服务是「单知识库槽位」设计，任何访客上传都会把当前库顶掉；
+# ② 每个问题都在花部署者的 DeepSeek 额度。公网暴露时必须锁死这两件事。
+PUBLIC_DEMO = os.environ.get("RAG_PUBLIC_DEMO", "off").strip().lower() != "off"
+DEMO_CHAT_CAP = int(os.environ.get("RAG_DEMO_CHAT_CAP", "300"))
+_demo_chats = 0
+
+# 答案缓存：Redis 为主（跨进程共享、重启不丢），L1 只做进程内加速。
+# 键 = collection 名 + 改写后问题 + recall_k/top_k + 模型 + prompt 版本，
+# 所以换一份文档（每次上传都是新 uuid collection）旧答案天然失效，不需要手工清。
+# RAG_ANSWER_CACHE=off 可以整块关掉做 A/B 对照。
+ANSWER_CACHE = os.environ.get("RAG_ANSWER_CACHE", "on").strip().lower() != "off"
+ANSWER_PROMPT_VERSION = "ap1"
 _CHAT_GATE = {"cond": None, "inflight": 0, "inflight_max": 0, "total": 0,
               "waited": 0, "wait_ms_max": 0.0, "wait_ms_total": 0.0,
               "reject": 0, "queue_hard": int(os.environ.get("RAG_QUEUE_HARD", "20"))}
@@ -1273,6 +1337,44 @@ async def _warm_llm_conn():
     print("[prewarm] 上游连接焐热 %.1f ms" % _WARM["conn_ms"])
 
 
+# 演示语料的预置路径（只有 RAG_PUBLIC_DEMO=on 才生效，本地开发完全不受影响）。
+DEMO_FILE = os.environ.get("RAG_DEMO_FILE", "").strip()
+DEMO_PRELOAD = {"status": "off", "detail": ""}
+
+
+@app.on_event("startup")
+async def _preload_demo_corpus():
+    """把 RAG_DEMO_FILE 指向的文件当成知识库灌进来。
+
+    为什么必须预置：① 向量库是 chromadb.Client() 内存库，进程一重启就空；
+    ② 只读模式又禁止访客上传替换。所以「启动时灌一次、运行时只读」是公网实例唯一
+    能同时保住「可问答」和「不被顶库」的做法。
+    """
+    if not PUBLIC_DEMO:
+        return
+    if not DEMO_FILE:
+        DEMO_PRELOAD.update(status="skipped", detail="RAG_DEMO_FILE 未设置")
+        print("[demo] 只读模式，但未预置语料", flush=True)
+        return
+    path = os.path.abspath(DEMO_FILE)
+    if not os.path.isfile(path):
+        DEMO_PRELOAD.update(status="missing", detail=path)
+        print("[demo] 预置文件不存在 -> " + path, flush=True)
+        return
+    t0 = time.perf_counter()
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        info = await _ingest_document(os.path.basename(path), raw)
+        cost = time.perf_counter() - t0
+        DEMO_PRELOAD.update(status="ok", detail="%s chunks in %.1f s" % (info["chunks"], cost))
+        print("[demo] 预置语料 %s：%s 块 / %s 字节，耗时 %.1f s"
+              % (info["filename"], info["chunks"], len(raw), cost), flush=True)
+    except Exception as e:
+        DEMO_PRELOAD.update(status="error", detail=(type(e).__name__ + ": " + str(e))[:200])
+        print("[demo] 预置失败 -> " + DEMO_PRELOAD["detail"], flush=True)
+
+
 @app.on_event("startup")
 async def _start_watchdog():
     if not _LOOP_LAG["started"]:
@@ -1319,9 +1421,64 @@ async def limits():
             "async_enabled": ASYNC_ENABLED}
 
 
+def _answer_key(query: str, req: "ChatRequest") -> str:
+    """答案缓存键。collection 进键 = 换文档自动失效；k / 模型 / prompt 版本进键 =
+    调检索参数或换模型不会读到旧答案。"""
+    import hashlib
+    h = hashlib.sha256()
+    h.update("|".join([ANSWER_PROMPT_VERSION, str(_state["collection"]), str(query),
+                       str(req.recall_k), str(req.top_k), "deepseek-chat"]).encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
+async def _answer_cache_get(key: str):
+    """命中返回 (payload, tier)。tier=L2 说明这份结果是跨进程/重启从 Redis 捞回来的。
+    命中计数写进 Redis hash，多 worker 汇总成一份，不再各报各的。"""
+    if not (ANSWER_CACHE and _CACHE is not None) or not key:
+        return None, None
+    val, tier = await _CACHE.aanswer_get(key)
+    if val is None:
+        await _CACHE.acounters_add("ans_misses", 1)
+        return None, None
+    await _CACHE.acounters_add("ans_hits", 1)
+    await _CACHE.acounters_add("ans_" + str(tier or "l1").lower(), 1)
+    saved = float((val.get("timings") or {}).get("total_ms") or 0.0)
+    if saved:
+        await _CACHE.acounters_add("ans_saved_ms", saved)
+    return val, tier
+
+
+def _cached_row(t_start: float, tier, hit: dict, req: "ChatRequest", rewrite_ms: float = 0.0) -> dict:
+    """命中时的耗时行：写真实测量值（一次 Redis GET），不把原答案的 ~2.9 s 冒充成自己的成绩。"""
+    orig = hit.get("timings") or {}
+    return {"rewrite_ms": round(rewrite_ms, 1), "recall_ms": 0.0, "rerank_ms": 0.0,
+            "generate_ms": 0.0, "total_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+            "cached": True, "cache_tier": tier, "orig_total_ms": orig.get("total_ms"),
+            "recall_k": req.recall_k, "top_k": req.top_k, "llm": "cache"}
+
+
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
-    """对外入口：先过准入闸（排队/限流），真正的流程在 _chat_core。"""
+    """对外入口：先查答案缓存，命中就既不排队也不花模型额度；未命中再过准入闸。
+
+    为什么缓存要在闸门外：并发闸限的是 torch 推理 + LLM 这类真活（MAX_CHATS=3）。
+    一次缓存命中只是 0.06 ms 的 Redis GET，让它在门外排队纯属自残。
+    """
+    global _demo_chats
+    if ANSWER_CACHE and not req.no_cache and not req.history and _state["collection"]:
+        t_cache = time.perf_counter()
+        hit, tier = await _answer_cache_get(_answer_key(req.question, req))
+        if hit is not None:
+            out = dict(hit)
+            out["timings"] = _cached_row(t_cache, tier, hit, req)
+            out["cache"] = tier
+            out["cached"] = True
+            out["queue_wait_ms"] = 0.0
+            return out
+    if PUBLIC_DEMO:
+        _demo_chats += 1
+        if _demo_chats > DEMO_CHAT_CAP:
+            raise HTTPException(status_code=429, detail=f"演示问答额度已用完（上限 {DEMO_CHAT_CAP} 次）。")
     async with _admit() as wait_ms:
         out = await _chat_core(req)
     out["queue_wait_ms"] = round(wait_ms, 1)
@@ -1343,6 +1500,16 @@ async def _chat_core(req: ChatRequest):
         query = _rewrite_question(req.history, req.question)
     t_rewrite = (time.perf_counter() - t0) * 1000.0
 
+    # 带 history 的追问，只有改写完成后才可能命中：不同的含糊追问经常改写成同一个独立问题
+    if ANSWER_CACHE and not req.no_cache and req.history and _state["collection"]:
+        hit, tier = await _answer_cache_get(_answer_key(query, req))
+        if hit is not None:
+            out = dict(hit)
+            out["timings"] = _cached_row(t_all, tier, hit, req, rewrite_ms=t_rewrite)
+            out["cache"] = tier
+            out["cached"] = True
+            return out
+
     # ② 向量宽召回（含 encode，是 CPU 活，挪出循环）
     t0 = time.perf_counter()
     if ASYNC_ENABLED:
@@ -1351,9 +1518,9 @@ async def _chat_core(req: ChatRequest):
         candidates = vs.similarity_search(query, k=req.recall_k)
     t_recall = (time.perf_counter() - t0) * 1000.0
     if not candidates:
-        row = _record_timing(rewrite_ms=t_rewrite, recall_ms=t_recall, rerank_ms=0.0,
-                             generate_ms=0.0, total_ms=(time.perf_counter() - t_all) * 1000.0,
-                             recall_k=req.recall_k, top_k=req.top_k, llm="none")
+        row = await _record_timing(rewrite_ms=t_rewrite, recall_ms=t_recall, rerank_ms=0.0,
+                                   generate_ms=0.0, total_ms=(time.perf_counter() - t_all) * 1000.0,
+                                   recall_k=req.recall_k, top_k=req.top_k, llm="none")
         return {"answer": "未找到相关内容", "sources": [], "rewritten_query": query, "timings": row}
 
     # ③ cross-encoder 精排（torch 推理，实测单发 969 ms，绝不能留在循环里）
@@ -1384,20 +1551,30 @@ async def _chat_core(req: ChatRequest):
 
     t_generate = (time.perf_counter() - t0) * 1000.0
     sources = [_to_source(d, score) for d, score in ranked]
-    row = _record_timing(rewrite_ms=t_rewrite, recall_ms=t_recall, rerank_ms=t_rerank,
-                         generate_ms=t_generate,
-                         total_ms=(time.perf_counter() - t_all) * 1000.0,
-                         recall_k=req.recall_k, top_k=req.top_k, llm=llm_used)
-    return {"answer": answer_text, "sources": sources, "rewritten_query": query, "timings": row}
+    row = await _record_timing(rewrite_ms=t_rewrite, recall_ms=t_recall, rerank_ms=t_rerank,
+                               generate_ms=t_generate,
+                               total_ms=(time.perf_counter() - t_all) * 1000.0,
+                               recall_k=req.recall_k, top_k=req.top_k, llm=llm_used)
+    out = {"answer": answer_text, "sources": sources, "rewritten_query": query, "timings": row,
+           "cache": None, "cached": False}
+    # 只缓存成功生成的答案：降级返回的检索原文不该被固化一小时
+    if ANSWER_CACHE and not req.no_cache and _CACHE is not None and _state["collection"] and llm_used != "fallback":
+        await _CACHE.aanswer_put(_answer_key(query, req), out)
+    return out
 
 
 @app.get("/api/timings")
 async def timings_stats():
-    """分段耗时聚合：中位数 / p95 / 占比 —— 用来回答「慢在哪一段」。"""
-    rows = _timing_rows()
+    """分段耗时聚合：中位数 / p95 / 占比 —— 用来回答「慢在哪一段」。
+
+    缓存命中的行不参与分位数（抄近路的成绩不该混进真实推理耗时），
+    命中情况单独在 cache 块里报，计数来自 Redis hash（跨进程聚合）。
+    """
+    rows = await _timing_rows()
+    live = [r for r in rows if not r.get("cached")]
     stats = {}
     for k in _TIMING_KEYS:
-        vals = [r[k] for r in rows if isinstance(r.get(k), (int, float))]
+        vals = [r[k] for r in live if isinstance(r.get(k), (int, float))]
         stats[k] = {"median": _percentile(vals, 0.5), "p95": _percentile(vals, 0.95),
                     "min": round(min(vals), 1) if vals else None,
                     "max": round(max(vals), 1) if vals else None}
@@ -1406,8 +1583,19 @@ async def timings_stats():
     for k in ("rewrite_ms", "recall_ms", "rerank_ms", "generate_ms"):
         med = stats[k]["median"]
         share[k] = round(med / tot * 100.0, 1) if (med and tot) else None
-    return {"n": len(rows), "stats": stats, "share_pct": share,
-            "samples": rows[-10:],
+    cache = {"enabled": bool(ANSWER_CACHE and _CACHE is not None), "ans_hits": 0, "ans_misses": 0,
+             "ans_l1": 0, "ans_l2": 0, "ans_saved_ms": 0.0, "hit_rate_pct": None,
+             "ttl_s": (_rc.ANSWER_TTL if _rc is not None else None),
+             "source": ("redis" if (_CACHE is not None and _CACHE.state == "up") else "memory")}
+    if _CACHE is not None:
+        c = await _CACHE.acounters_read() or {}
+        for k in ("ans_hits", "ans_misses", "ans_l1", "ans_l2"):
+            cache[k] = int(float(c.get(k, 0) or 0))
+        cache["ans_saved_ms"] = round(float(c.get("ans_saved_ms", 0.0) or 0.0), 1)
+    asked = cache["ans_hits"] + cache["ans_misses"]
+    cache["hit_rate_pct"] = round(cache["ans_hits"] / asked * 100.0, 1) if asked else None
+    return {"n": len(rows), "n_live": len(live), "stats": stats, "share_pct": share,
+            "cache": cache, "samples": rows[-10:],
             "source": ("redis" if (_CACHE is not None and _CACHE.state == "up") else "memory")}
 
 
@@ -1448,14 +1636,20 @@ def _index_size():
 async def health():
     return {
         "status": "ok",
+        "demo": PUBLIC_DEMO,
+        "demo_chats": _demo_chats,
+        "demo_preload": DEMO_PRELOAD,
         "loaded": _state["vectorstore"] is not None,
         "chunks": _state["chunks"],
-        "vectors": _index_size(),
+        "vectors": (await asyncio.to_thread(_index_size)),
         "filename": _state["filename"],
         "pages": _state["pages"],
         "format": _format_of(_state["filename"]) if _state["filename"] else None,
         "chunk_size": _state["chunk_size"],
         "chunk_mode": _state["chunk_mode"],
         "ocr": _state["ocr"],
-        "ocr_status": _ocr_status(),
+        "ocr_status": await _ocr_status_a(),
+        "answer_cache": {"enabled": bool(ANSWER_CACHE and _CACHE is not None),
+                         "ttl_s": (_rc.ANSWER_TTL if _rc is not None else None),
+                         "l1_cap": (_rc.L1_ANSWER_MAX if _rc is not None else None)},
     }

@@ -83,7 +83,15 @@ export default function Message({ message, onRetry }) {
               排队 {(message.queueWaitMs / 1000).toFixed(1)}s
             </span>
           )}
-          {!isUser && message.timings && (
+          {!isUser && message.cached && (
+            <span
+              className="elapsed ok"
+              title={`答案缓存命中：${message.cacheTier === 'L2' ? 'Redis L2（跨进程 / 重启后仍然有效）' : '进程内 L1'}。同一问题首次真跑用了 ${message.timings?.orig_total_ms ?? '?'} ms（召回+精排+生成），这次只付一次缓存读取`}
+            >
+              {message.cacheTier === 'L2' ? 'Redis 缓存' : '缓存'} {(message.timings?.total_ms ?? 0).toFixed(1)}ms
+            </span>
+          )}
+          {!isUser && message.timings && !message.cached && (
             <span
               className="elapsed"
               title={`服务端实测分段：改写 ${message.timings.rewrite_ms} ms · 召回 ${message.timings.recall_ms} ms · 精排 ${message.timings.rerank_ms} ms · 生成 ${message.timings.generate_ms} ms`}
