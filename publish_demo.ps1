@@ -125,14 +125,27 @@ for ($i = 1; $i -le $TunnelRetry; $i++) {
 }
 if (-not $url) { Log '隧道未拿到 URL，docs/demo.json 将写空串（页面显示"当前不在线"）' }
 
-# ---- 6. 自检 ----
+# ---- 6. 自检（本机 ISP DNS 常对新建的 trycloudflare 域名返回负缓存，故用公共 DNS 解析 + curl --resolve）----
 if ($url) {
-  try {
-    $hh = Invoke-RestMethod -Uri ($url + '/api/health') -TimeoutSec 20
-    Log ("公网 health 通过 demo={0} chunks={1}" -f $hh.demo, $hh.chunks)
-    $up = Invoke-WebRequest -Uri ($url + '/lesson-09.html') -UseBasicParsing -TimeoutSec 20
-    Log ("公网课件探测：{0} 字节 / 含MRR={1}（应为 False）" -f $up.RawContentLength, ($up.Content -match 'MRR'))
-  } catch { Log ("公网自检失败：{0}" -f $_.Exception.Message) }
+  $host2 = ($url -replace '^https://','')
+  $ip = ''
+  foreach ($dns in '223.5.5.5','119.29.29.29','8.8.8.8') {
+    try {
+      $r = Resolve-DnsName -Name $host2 -Server $dns -ErrorAction Stop | Where-Object { $_.IPAddress } | Select-Object -First 1
+      if ($r) { $ip = $r.IPAddress; Log ("DNS {0} -> {1}" -f $dns, $ip); break }
+    } catch { }
+  }
+  if ($ip) {
+    $res = curl.exe -s -o NUL -w "%{http_code} %{size_download} %{time_total}" --resolve ("{0}:443:{1}" -f $host2, $ip) --max-time 25 $url
+    Log ("公网首页：{0}" -f $res)
+    $api = curl.exe -s --resolve ("{0}:443:{1}" -f $host2, $ip) --max-time 25 ($url + '/api/health')
+    if ($api) {
+      $hj = $api | ConvertFrom-Json
+      Log ("公网 health：demo={0} chunks={1} preload={2}" -f $hj.demo, $hj.chunks, $hj.demo_preload.status)
+      $lk = curl.exe -s --resolve ("{0}:443:{1}" -f $host2, $ip) --max-time 25 -o NUL -w "%{http_code}" -X POST -F "x=1" ($url + '/api/upload')
+      Log ("公网上传探测（应 403）：{0}" -f $lk)
+    } else { Log '公网 health 无响应' }
+  } else { Log '隧道域名在公共 DNS 上也未生效（可能要再等 1~2 分钟）' }
 }
 
 # ---- 7. 写 docs/demo.json ----

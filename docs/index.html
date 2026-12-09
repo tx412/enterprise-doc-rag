@@ -98,9 +98,9 @@ cd frontend &amp;&amp; npm install &amp;&amp; npm run dev   # http://127.0.0.1:5
       btn.href = d.url;
       btn.style.display = 'inline-block';
       st.innerHTML = '在线演示：<code>' + d.url + '</code>　只读问答 · 语料为虚构示例手册 · 问答上限 300 次（缓存命中不计）。'
-        + '服务跑在本机并经 Cloudflare 临时隧道，地址每次重启会变、关机即下线。最近一次发布：' + (d.updated || '—');
+        + '服务跑在本机并经 Cloudflare 临时隧道，地址每次重启会变、关机即下线。最近一次发布：' + (d.updated || '—')+ '<br><b>打不开时的第一步：是 DNS，不是服务。</b>新建隧道域名的解析常被国内运营商 DNS 负缓存（本机实测 ISP 返回 NXDOMAIN，而 223.5.5.5 / 8.8.8.8 正常）。浏览器设置里开启「安全 DNS（使用 https://dns.google/dns-query 或阿里 DNS）」，或把网卡 DNS 改成 223.5.5.5，即可打开；手机用移动数据通常直接就能开。';
     })
-    .catch(function () { st.textContent = '在线演示当前不在线：本机服务或隧道未运行（跑 ./publish_demo.ps1 重新发布）。'; });
+  .catch(function () { st.textContent = '在线演示当前不在线：本机服务或隧道未运行（跑 ./publish_demo.ps1 重新发布）；若按钮能看到但页面打不开，先按下方说明改用公共 DNS。'; });
 })();
 </script>
 </div></body></html>
