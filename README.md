@@ -92,36 +92,52 @@
 缓存断言踩过一个坑，值得记下来：第一版拿固定问题当「冷问」，结果复用了上一轮的 L1，
 「配额 +2」断言直接假失败 —— 所以脚本给冷问加了时间戳校验码，保证必未命中。
 
-**自愈**：`watch_demo.ps1` 由计划任务 `RAG-DemoWatch` 每 15 分钟执行（实测系统于 11:11 自行触发，
-9 秒完成，只探测不重建）。只有「redis/后端/预览真缺」或「cloudflared 进程真消失」才调 `publish_demo.ps1`，
+**自愈（12-11 升级为三态判定）**：`watch_demo.ps1` 由计划任务 `RAG-DemoWatch` 每 15 分钟执行
+（实测系统于 11:11、11:26、11:41 自行触发，整轮 3~9 秒，只探测不重建）。
+只有「redis/后端/预览真缺」或「cloudflared 进程真消失」才调 `publish_demo.ps1`，
 且两次重建隧道间隔 ≥30 分钟（quick tunnel 有 IP 级 429 配额，且地址会变）。
+
+公网探测从「失败就计数」改成 **ok / dns / local / down** 四态，因为原来有一类误判很贵：
+DNS 负缓存时服务其实活着，但旧逻辑连数 3 次失败（=45 分钟）就会重建隧道 —— **换掉一个已经传播出去的地址**，
+新地址又立刻被同一批运营商负缓存，等于自己把自己搞下线。四态实测（`./watch_demo.ps1 -SelfTest`）：
+
+| 场景 | 判定 | 依据 | 耗时 | 是否重建隧道 |
+|---|---|---|---|---|
+| 正常运行 | `ok` | 系统 DNS + HTTPS 直接 200，`chunks=7` | 2,174 ms | 否 |
+| 系统 DNS 解析失败/走不通，公共 DNS 能解析 | `dns` | 223.5.5.5 解析到 `104.16.230.132` → `curl --resolve` 拿到 200 且 `chunks=7` | 4,851 ms | **否**（旧逻辑会重建） |
+| 随机不存在的隧道域名 | `down` | 三家公共 DNS 全解析不出（no-dns-record） | 2,877 ms | 计数，连续 2 次才重建 |
+| 隧道不通 **且** 本机 `127.0.0.1:8010` 也不健康 | `local` | 后端 wedged / 整机异常 | — | 连续 2 次 → 重建整套 |
+
+判定为 `dns` 时日志明确写「判定为本地/运营商 DNS 负缓存：不重建隧道」，并把 `bad`、`bad_local` 同时清零；
+`_watch.json` 现在会持久化 `bad / bad_local / last_tunnel / url`。用 `RAG_WATCH_SKIP_SYS=1` 可复现第二行那个场景
+（该变量只跳过系统 DNS 探测，不影响正常巡检）。
+
 `schtasks /sc onlogon` 变体需管理员权限（实测 Access denied）；登录态下分钟级任务本身会续跑。
 
 ### 让演示持续在线的电源前提（12-11 实测）
 
-自托管演示最大的敌人不是代码，是 Windows 的省电策略。实测本机（笔记本，PCSystemType=2）：
+自托管演示最大的敌人不是代码，是 Windows 的省电策略。实测本机（笔记本，`PCSystemType=2`）：
 
 | 项 | 默认值 | 现在 | 命令 |
 |---|---|---|---|
-| AC 睡眠超时 `STANDBYIDLE` | **900 s**（15 分钟必睡，刚好等于看门狗周期） | 0 = 从不 | `powercfg /change standby-timeout-ac 0` |
+| AC 睡眠超时 `STANDBYIDLE` | **900 s**（15 分钟必睡，恰好等于看门狗周期） | 0 = 从不 | `powercfg /change standby-timeout-ac 0` |
 | DC 睡眠超时 | 600 s | 0 = 从不 | `powercfg /change standby-timeout-dc 0` |
 | AC/DC 休眠超时 `HIBERNATEIDLE` | **10800 s = 3 小时** | 0 = 从不 | `powercfg /change hibernate-timeout-ac 0` |
 | 磁盘超时 | 20 分钟 | 0 | `powercfg /change disk-timeout-ac 0` |
 | 关屏 | 5 分钟 | 保留（不影响服务） | — |
 
-前两项是 12-11 上午改的；第三项（休眠 10800 s）是同日 11:29 复查 `powercfg /q SCHEME_CURRENT`
-时新发现的，同样已归零。这类「默认值刚好卡在你要离开多久」的坑，只能靠回查电源方案确认，
+前两项是 12-11 上午改的；第三项（休眠 10800 s）是同日 11:29 回查 `powercfg /q SCHEME_CURRENT` 时新发现的，
+同样已归零。这类「默认值刚好卡在你离开多久」的坑，只能靠回查电源方案确认，
 不能因为 `powercfg /change` 没报错就当它不存在。
 
 **仍未解决：合盖动作。** `powercfg /q SCHEME_CURRENT SUB_BUTTONS` 展开后子组里只有
 「开始菜单电源按钮」（`UIBUTTON_ACTION`），**没有**「合上盖子时的操作」（GUID
-`5ca83367-6e45-459f-a27b-476b1d01c936`）；对 `LIDACTION` 执行 `setacvalueindex` 静默无效果，
+`5ca83367-6e45-459f-a27b-476b1d01c936`）；对 `LIDACTION` 执行 `setacvalueindex` 静默无效，
 复查整机方案也搜不到该 GUID。结论：这台机器的电源方案不暴露合盖策略，**合盖大概率仍会睡眠**，
-而 `SetThreadExecutionState` 一类的「请求保持唤醒」拦不住合盖事件。所以对外演示期间请保持
-盖子开启；`watch_demo.ps1` 能在唤醒后 15 分钟内把服务捞回来，但隧道地址可能会变。
+而 `SetThreadExecutionState` 这类「请求保持唤醒」拦不住合盖事件。对外演示期间请保持盖子开启；
+`watch_demo.ps1` 能在唤醒后 15 分钟内把服务捞回来，但隧道地址可能会变。
 
-`powercfg /h`（休眠开关）需要管理员权限，实测被拒；上述 4 条 `powercfg /change` 不需要。
-
+`powercfg /h`（休眠开关）需要管理员权限，实测被拒；上表 4 条 `powercfg /change` 不需要。
 
 ## 架构
 
