@@ -112,6 +112,20 @@ DNS 负缓存时服务其实活着，但旧逻辑连数 3 次失败（=45 分钟
 `_watch.json` 现在会持久化 `bad / bad_local / last_tunnel / url`。用 `RAG_WATCH_SKIP_SYS=1` 可复现第二行那个场景
 （该变量只跳过系统 DNS 探测，不影响正常巡检）。
 
+**故障注入实测（12-11 11:45-11:47，真的把服务杀了）**：手动结束 4173 预览进程（PID 9036，确认过命令行是
+`vite preview --outDir dist_demo --port 4173`）→ 公网立刻 **502 Bad Gateway** → 看门狗 11:46:31 检出
+`preview4173=False` → 调 `publish_demo.ps1 -SkipBuild -KeepTunnel`：
+11:46:41 后端健康、11:46:43 拉起预览、**11:46:56 旧地址探活 200 → 沿用不换域名**、11:47:21 自检全绿
+（首页 200/1,692 B、upload 403、课件 200 无 `MRR`、冷问 `total_ms=4930.2` cached=False、重复问 **2.1 ms** 命中 L1）。
+**检出→恢复完成 57 秒**，公网地址全程未变。没有 `-KeepTunnel` 时这一步会杀掉 cloudflared 重开 quick tunnel，
+地址一变，已经转出去的链接当场失效，还要再排一次 429 和一轮 DNS 负缓存。
+
+顺带修掉一个日志污染：`publish_demo.ps1` 被 `Start-Process` 重定向时按 OEM 代码页（本机 936/GBK）输出，
+上层用 UTF-8 读就把乱码写进了 `watch.log`（11:47 那批 `pub|` 行可见）。现在子进程顶部强制
+`[Console]::OutputEncoding = UTF8`（实测重定向字节头变成 `e5 ad 90` = 「子」），
+`watch_demo.ps1` 再加一道兜底：按 UTF-8 解出 `` 就退回 ANSI 重读（GBK/UTF-8 两份样本分别命中
+`fallback-ANSI` 与 `utf8-ok`）。
+
 `schtasks /sc onlogon` 变体需管理员权限（实测 Access denied）；登录态下分钟级任务本身会续跑。
 
 ### 让演示持续在线的电源前提（12-11 实测）
