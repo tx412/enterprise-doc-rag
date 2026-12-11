@@ -113,9 +113,12 @@ export default function App() {
     }
   }, [loadSuggestions])
 
-  // ── 运行状态：并发闸 + 事件循环滞后，4 s 一轮（后端没起就静默跳过，不刷错误） ──
+  // ── 运行状态：并发闸 + 事件循环滞后。只在标签页可见时轮询（15 s 一轮），
+  //    隐藏就停；问答结束后立刻补一次——数字真正会变的只有那一刻。──
+  const refreshRuntimeRef = useRef(null)
   useEffect(() => {
     let alive = true
+    let timer = null
     async function pollRuntime() {
       try {
         const [limits, lag] = await Promise.all([
@@ -128,11 +131,24 @@ export default function App() {
         /* 后端重启中，下一轮再试 */
       }
     }
-    pollRuntime()
-    const timer = setInterval(pollRuntime, 4000)
+    refreshRuntimeRef.current = pollRuntime
+    const start = () => {
+      if (timer) return
+      pollRuntime()
+      timer = setInterval(pollRuntime, 15000)
+    }
+    const stop = () => {
+      clearInterval(timer)
+      timer = null
+    }
+    const onVis = () => (document.hidden ? stop() : start())
+    start()
+    document.addEventListener('visibilitychange', onVis)
     return () => {
       alive = false
-      clearInterval(timer)
+      stop()
+      refreshRuntimeRef.current = null
+      document.removeEventListener('visibilitychange', onVis)
     }
   }, [])
 
@@ -252,6 +268,7 @@ export default function App() {
         setError(`提问失败：${err.message}`)
       } finally {
         setLoading(false)
+        if (refreshRuntimeRef.current) refreshRuntimeRef.current()
       }
     },
     [loading, messages, params.recallK, params.topK, question],
