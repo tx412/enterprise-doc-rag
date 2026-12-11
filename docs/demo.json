@@ -1,5 +1,5 @@
 {
   "url": "https://feel-legislative-impossible-moore.trycloudflare.com",
   "updated": "2026-12-11 11:02",
-  "note": "只读演示：不支持上传；问答按自然日限 300 问（Redis 计数，重启不清零，缓存命中不计额度）；隧道地址每次重启会变，本文件由 publish_demo.ps1 自动维护"
+  "note": "只读演示：不支持上传；问答按自然日限 300 问（Redis 计数，重启不清零，缓存命中不计额度）；隧道地址每次重启会变；演示期间电脑需开机且不合盖（已把 AC/DC 睡眠与休眠超时改 0，但本机电源方案不暴露合盖策略）；本文件由 publish_demo.ps1 自动维护"
 }
