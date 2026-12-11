@@ -36,7 +36,10 @@ function Run-Pub([string[]]$Args2) {
         -WorkingDirectory $root -WindowStyle Hidden -PassThru `
         -RedirectStandardOutput $o -RedirectStandardError $er
   if (-not $p.WaitForExit(600000)) { try { $p.Kill() } catch { }; Line 'publish 超时 600 秒，已终止' }
-  Get-Content $o -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { Line ("  pub| " + $_) }
+  $txt = @(Get-Content $o -Encoding UTF8 -ErrorAction SilentlyContinue)
+  # 兜底：若按 UTF-8 解出替换符，说明子进程还是 OEM 代码页输出，改用 ANSI 再读一次
+  if (($txt -join "`n").Contains([char]0xFFFD)) { $txt = @(Get-Content $o -Encoding Default -ErrorAction SilentlyContinue) }
+  foreach ($ln in $txt) { Line ("  pub| " + $ln) }
 }
 function Read-DemoUrl {
   try { return [string]((Get-Content $demoJ -Raw -Encoding UTF8) | ConvertFrom-Json).url } catch { return '' }
@@ -129,7 +132,7 @@ Line ("进程：redis=$r backend8010=$b preview4173=$v")
 
 if (-not ($r -and $b -and $v)) {
   Line '本机服务缺失，重建（多半是重启导致，隧道一并重开）'
-  Run-Pub @('-SkipBuild')
+  Run-Pub @('-SkipBuild','-KeepTunnel')
   $st.last_tunnel = Epoch; $st.bad = 0; $st.url = Read-DemoUrl
   Save-State $st; Remove-Item $lockF -ErrorAction SilentlyContinue
   Line '---- 看门狗结束（已重建）----'; exit 0
@@ -161,7 +164,7 @@ if ($p.state -eq 'ok') {
 } elseif ($p.state -eq 'local') {
   $st.bad_local = [int]$st.bad_local + 1
   Line ("本机后端 8010 也不健康（连续第 {0} 次）：{1} {2}" -f $st.bad_local, $p.via, $p.msg)
-  if ($st.bad_local -ge 2) { Line '连续 2 次本机后端异常 -> 重建整套（含隧道）'; $st.bad_local = 0; $st.bad = 0; Run-Pub @('-SkipBuild'); $st.last_tunnel = Epoch }
+  if ($st.bad_local -ge 2) { Line '连续 2 次本机后端异常 -> 重建整套（含隧道）'; $st.bad_local = 0; $st.bad = 0; Run-Pub @('-SkipBuild','-KeepTunnel'); $st.last_tunnel = Epoch }
 } else {
   $st.bad = [int]$st.bad + 1
   Line ("公网确认真下线（第 {0} 次）：{1}" -f $st.bad, $p.via)

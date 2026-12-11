@@ -5,16 +5,21 @@
 #           .\publish_demo.ps1 -Check       只按现有地址做公网自检（不重开隧道、不提交）
 #           .\publish_demo.ps1 -OnlyTunnel  跳过前端构建，只重探隧道
 #           .\publish_demo.ps1 -NoPush      不提交 GitHub
+#           .\publish_demo.ps1 -KeepTunnel 服务坏了但隧道仍活着时沿用现有地址，不换域名（省 429 配额，不让已传播的链接失效）
 # ============================================================
 param(
   [switch]$SkipBuild,
   [switch]$NoPush,
   [switch]$OnlyTunnel,
   [switch]$Check,
+  [switch]$KeepTunnel,
   [int]$TunnelRetry = 5,
   [int]$TunnelWaitSec = 240
 )
 $ErrorActionPreference = 'Continue'
+# 被 Start-Process 重定向时，控制台默认用 OEM 代码页(本机 936/GBK)输出，
+# 上层按 UTF-8 读就会变成乱码并写进 watch.log —— 这里强制 UTF-8。
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $root     = Split-Path -Parent $MyInvocation.MyCommand.Path
 $py       = Join-Path $root '.venv\Scripts\python.exe'
 $redisExe = Join-Path $root 'tools_redis\redis5\redis-server.exe'
@@ -151,6 +156,27 @@ if (-not (Test-Port 4173)) {
 
 # ---- 5. 公网隧道（quick tunnel 有 IP 级 429 限流，退避重试；每次尝试都会消耗配额，勿高频）----
 $url = ''
+# -KeepTunnel：只要 demo.json 里的旧地址现在还能 200（8010/4173 已在第 3、4 步被拉起来），
+# 就沿用旧地址。否则「后端崩一次」=「公网换一次域名」：别人手里的链接当场失效，
+# 新域名还要再吃一轮 DNS 负缓存 + 一次 429 配额。
+if ($KeepTunnel) {
+  $old = ''
+  if (Test-Path $demoJson) { try { $old = [string]((Get-Content $demoJson -Raw -Encoding UTF8) | ConvertFrom-Json).url } catch { $old = '' } }
+  $nproc = @(Get-Process cloudflared -ErrorAction SilentlyContinue).Count
+  if ($old -and $nproc -gt 0) {
+    $oc = ''
+    try { $oc = & curl.exe -s -o NUL -w '%{http_code}' --max-time 25 ($old + '/api/health') 2>$null } catch { $oc = '' }
+    if ([string]$oc -eq '200') {
+      Log ("-KeepTunnel：现有隧道探活 200（cloudflared {0} 个进程），沿用地址不换" -f $nproc)
+      $url = $old
+    } else {
+      Log ("-KeepTunnel：旧地址探活返回 {0}，判定隧道已失效，走重建" -f [string]$oc)
+    }
+  } else {
+    Log ("-KeepTunnel：但旧地址=[{0}] cloudflared 进程={1}，无隧道可复用，走重建" -f $old, $nproc)
+  }
+}
+if (-not $url) {
 for ($i = 1; $i -le $TunnelRetry; $i++) {
   Get-Process cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Seconds 2
@@ -171,6 +197,8 @@ for ($i = 1; $i -le $TunnelRetry; $i++) {
   Get-Process cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force
   if ($i -lt $TunnelRetry) { Log ("  等待 {0} 秒后重试" -f $TunnelWaitSec); Start-Sleep -Seconds $TunnelWaitSec }
 }
+}   # end if (-not $url)：重建分支
+
 if (-not $url) { Log '隧道未拿到 URL，docs/demo.json 写空串（页面显示"当前不在线"）' } else { Log ("隧道：{0}" -f $url) }
 
 # ---- 6. 自检 ----
