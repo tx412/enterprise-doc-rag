@@ -9,9 +9,11 @@
 !/requirements.txt
 !/start_demo.ps1
 !/publish_demo.ps1
+!/watch_demo.ps1
 !/backend/
 !/frontend/
 !/docs/
+!/scripts/
 
 # ---- 目录内仍要排除的非代码 ----
 __pycache__/

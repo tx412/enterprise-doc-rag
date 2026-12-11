@@ -48,16 +48,49 @@
 - 启动时按 `RAG_DEMO_FILE` 预置一份虚构语料（`示例员工手册.md`，4,691 B → 7 块，0.3 s），不依赖任何私有文档。
 - `POST /api/upload` → **403 中文拒绝**，防止访客换成自己的库再公开问答。
 - 问答上限 `RAG_DEMO_CHAT_CAP=300`；前端用 `RAG_DEMO_BUILD=1`（`publicDir:false`）构建 `dist_demo`，**课件不进包**：线上 `GET /lesson-09.html` 只返回 1,692 B 的应用外壳，内容无 `MRR`。
-- 一键发布：`./publish_demo.ps1`（redis → 构建 → 后端 8010 → 预览 4173 → 隧道 → 写 `docs/demo.json` → push）。
+- 一键发布：`./publish_demo.ps1`（redis → 构建 → 后端 8010 → 预览 4173 → 隧道 → 公网自检 → 写 `docs/demo.json` → push）。
+- 只想复测不改隧道：`./publish_demo.ps1 -Check`（读 `docs/demo.json` 里的地址做自检，不重开隧道、不提交）；`-OnlyTunnel` 跳过前端构建只重探隧道。
+- 看门狗：`./watch_demo.ps1` 由计划任务每 15 分钟跑一次，负责拉起 redis / 8010 / 4173，并在 cloudflared 进程消失时重开隧道（同一 IP 有 429 配额，脚本内限流 30 分钟一次）。
 
 **实测（公网链路，经 Cloudflare 隧道）**
 
-| 项 | 结果 |
-|---|---|
-| `GET /` | 200 / 1,692 B / 1.34 s |
-| `POST /api/chat` | 200 / 3,250 B，墙钟 3.02 s，服务端 `total_ms=1815.5`，答案数值（550 元/晚、120 元/天、30 自然日、500 元以上需发票）全部命中语料 |
-| 重复同一问 | **1.1 ms**（`cache=L1`） |
-| `POST /api/upload` | **403** |
+| 项 | 首轮实测（12-09） | 复检（12-11，机器重启后重发） |
+|---|---|---|
+| `GET /` | 200 / 1,692 B / 1.34 s | 200 / 1,692 B / 2.73 s |
+| `GET /api/health` | 200 / 1,069 B | `demo=true chunks=7 preload=ok redis=up` |
+| `POST /api/chat` 冷问 | 200 / 3,250 B，墙钟 3.02 s，服务端 `total_ms=1815.5` | 墙钟 2.38 s，服务端 `total_ms=1647.6`，答案命中 550 元/晚、400 元/晚 |
+| 重复同一问 | 服务端 **1.1 ms**（`cache=L1`） | 服务端 **1.0 / 1.2 ms**，墙钟 1.13 s（跨境链路占大头） |
+| `POST /api/upload`（带真实文件） | 403 | **403** + 中文原因 |
+| `GET /lesson-09.html` | 1,692 B 应用外壳，无 `MRR` | 200 / 1,692 B，`含MRR=False` |
+| 配额计数 | 2 问后 `demo_chats=1` | 5 次问答后 `demo_chats=1`（缓存命中不计额度） |
+
+**打不开时先查 DNS，别急着判服务下线**：新建的 `*.trycloudflare.com` 记录常被运营商 DNS 负缓存，
+本机 12-09 实测系统 DNS 返回 NXDOMAIN 而 223.5.5.5 / 8.8.8.8 正常；12-11 复测系统 DNS 已能解析
+（`2606:4700::6810:e784` + `104.16.231.132`），说明是负缓存过期而非封锁。注意 trycloudflare
+**没有泛解析**，每条隧道一条 A 记录，所以拿任意随机子域去测 DNS 得到的 NXDOMAIN 不能作为判据。
+
+### 验收脚本（可复跑，不是口头承诺）
+
+`python scripts/verify_public_demo.py [base_url] [--ip 解析IP]` —— 7 项断言：health 锁库、冷问必未命中缓存、
+重复问命中层级且服务端 <50 ms、`no_cache` 强制真算、演示配额只计真算、访客上传 403、课件不泄漏。
+本机与公网各跑一次 **7/7 PASS**：
+
+| 断言 | 本机 `127.0.0.1:8010` | 公网隧道 |
+|---|---|---|
+| 冷问（服务端 / 墙钟） | 3,044.3 / 3,065 ms | 2,278.6 / 4,501 ms |
+| 重复问（服务端 / 墙钟） | **0.9 / 2 ms**（L1） | **1.2 / 2,288 ms**（L1） |
+| `no_cache` 强制真算 | 1,955.7 ms | 3,167.3 ms |
+| 配额增量 | +2 | +2 |
+| 带真实文件的上传 | 403 | 403 |
+| 课件探测 | 404（后端未挂载该路径） | 200 应用外壳 1,692 B，无 `MRR` |
+
+缓存断言踩过一个坑，值得记下来：第一版拿固定问题当「冷问」，结果复用了上一轮的 L1，
+「配额 +2」断言直接假失败 —— 所以脚本给冷问加了时间戳校验码，保证必未命中。
+
+**自愈**：`watch_demo.ps1` 由计划任务 `RAG-DemoWatch` 每 15 分钟执行（实测系统于 11:11 自行触发，
+9 秒完成，只探测不重建）。只有「redis/后端/预览真缺」或「cloudflared 进程真消失」才调 `publish_demo.ps1`，
+且两次重建隧道间隔 ≥30 分钟（quick tunnel 有 IP 级 429 配额，且地址会变）。
+`schtasks /sc onlogon` 变体需管理员权限（实测 Access denied）；登录态下分钟级任务本身会续跑。
 
 ## 架构
 
@@ -121,6 +154,8 @@ Windows 可一键起两个服务：`./start_demo.ps1`。Redis 可选，没装会
 backend/   main.py(78,376 B) + ocr_geo.py + ocr_utils.py + redis_cache.py(15,646 B)
 frontend/  index.html / vite.config.js / src(9 个文件)
 docs/      GitHub Pages 项目主页 + demo.json（公网隧道地址，脚本自动维护）
+scripts/   verify_public_demo.py（公网契约验收，7 项断言）
+根目录     start_demo.ps1 / publish_demo.ps1 / watch_demo.ps1
 ```
 
 ## 本仓库有意不包含
@@ -142,4 +177,5 @@ docs/      GitHub Pages 项目主页 + demo.json（公网隧道地址，脚本�
 - 样本量偏小（10 / 26 题），网格每档 1~3 次，**没有置信区间**；残余句中切断 30.0%。
 - 单请求没变快反而 **+49%**（4,401.9 → 6,574.2 ms）：异步化解决的是排队，不是算力。
 - 答案缓存是**整问级**（同参数同问题才命中），不做语义近似命中 —— 近似命中会让评测和引用一起失真。
-- 公网演示走 trycloudflare 临时隧道：地址每次重启会变、有 IP 级 429 限流，且本机系统 DNS 对 `*.trycloudflare.com` 返回 NXDOMAIN（需浏览器安全 DNS 或把适配器 DNS 设为 223.5.5.5）。长期方案是 HF Spaces / Render（需账号与 ≥2 GB 内存，bge + 精排常驻）。
+- 公网演示走 trycloudflare 临时隧道：地址每次重启会变（本机实测连续 2 次 429 后需等约 2 天配额恢复才一次成功），且新建域名常被运营商 DNS 负缓存 1~2 天。长期方案是 HF Spaces / Render（需账号与 ≥2 GB 内存，bge + 精排常驻）。
+- 演示进程跑在个人电脑上，关机即下线；`watch_demo.ps1` 只能自愈进程，救不了断电。
