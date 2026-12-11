@@ -1,5 +1,5 @@
 {
-  "url": "",
-  "updated": "—",
-  "note": "只读演示；空 url 表示当前不在线"
+  "url": "https://entirely-mom-ferry-challenge.trycloudflare.com",
+  "updated": "2026-12-11 10:51",
+  "note": "只读演示：不支持上传、每日限 300 问；隧道地址每次重启会变，本文件由 publish_demo.ps1 自动维护"
 }
