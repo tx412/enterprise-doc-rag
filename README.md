@@ -97,6 +97,32 @@
 且两次重建隧道间隔 ≥30 分钟（quick tunnel 有 IP 级 429 配额，且地址会变）。
 `schtasks /sc onlogon` 变体需管理员权限（实测 Access denied）；登录态下分钟级任务本身会续跑。
 
+### 让演示持续在线的电源前提（12-11 实测）
+
+自托管演示最大的敌人不是代码，是 Windows 的省电策略。实测本机（笔记本，PCSystemType=2）：
+
+| 项 | 默认值 | 现在 | 命令 |
+|---|---|---|---|
+| AC 睡眠超时 `STANDBYIDLE` | **900 s**（15 分钟必睡，刚好等于看门狗周期） | 0 = 从不 | `powercfg /change standby-timeout-ac 0` |
+| DC 睡眠超时 | 600 s | 0 = 从不 | `powercfg /change standby-timeout-dc 0` |
+| AC/DC 休眠超时 `HIBERNATEIDLE` | **10800 s = 3 小时** | 0 = 从不 | `powercfg /change hibernate-timeout-ac 0` |
+| 磁盘超时 | 20 分钟 | 0 | `powercfg /change disk-timeout-ac 0` |
+| 关屏 | 5 分钟 | 保留（不影响服务） | — |
+
+前两项是 12-11 上午改的；第三项（休眠 10800 s）是同日 11:29 复查 `powercfg /q SCHEME_CURRENT`
+时新发现的，同样已归零。这类「默认值刚好卡在你要离开多久」的坑，只能靠回查电源方案确认，
+不能因为 `powercfg /change` 没报错就当它不存在。
+
+**仍未解决：合盖动作。** `powercfg /q SCHEME_CURRENT SUB_BUTTONS` 展开后子组里只有
+「开始菜单电源按钮」（`UIBUTTON_ACTION`），**没有**「合上盖子时的操作」（GUID
+`5ca83367-6e45-459f-a27b-476b1d01c936`）；对 `LIDACTION` 执行 `setacvalueindex` 静默无效果，
+复查整机方案也搜不到该 GUID。结论：这台机器的电源方案不暴露合盖策略，**合盖大概率仍会睡眠**，
+而 `SetThreadExecutionState` 一类的「请求保持唤醒」拦不住合盖事件。所以对外演示期间请保持
+盖子开启；`watch_demo.ps1` 能在唤醒后 15 分钟内把服务捞回来，但隧道地址可能会变。
+
+`powercfg /h`（休眠开关）需要管理员权限，实测被拒；上述 4 条 `powercfg /change` 不需要。
+
+
 ## 架构
 
 ```mermaid
