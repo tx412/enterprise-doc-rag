@@ -14,7 +14,7 @@
     3 /api/chat 重复问   cached=true、命中层级、服务端 total_ms < 50
     4 no_cache=true    必须重新真算（证明评测没被缓存抄近路）
     5 /api/upload      带真实文件必须 403（知识库锁定）
-    6 /lesson-*.html   不得出现课件内容（无泄漏）
+    6 /lesson-05|09|10.html 三个探针都不得出现课件正文（MRR / 看门狗 / 置信区间）
     7 配额计数          缓存命中不消耗 demo_chats
 """
 import argparse
@@ -26,8 +26,9 @@ import urllib.error
 import urllib.request
 
 COLD_Q = "出差住宿每晚不能超过多少钱？"
-LESSON_PROBE = "/lesson-09.html"
-LEAK_TOKEN = "MRR"
+# 每加一课都要放进来：公网只该拿到 SPA 外壳，不该拿到任何课件正文
+LESSON_PROBES = ["/lesson-05.html", "/lesson-09.html", "/lesson-10.html"]
+LEAK_TOKENS = ["MRR", "\u770b\u95e8\u72d7", "\u7f6e\u4fe1\u533a\u95f4"]
 
 
 def force_ip(host, ip):
@@ -137,13 +138,16 @@ def main():
     st, body, ms = req(args.base, "/api/upload", raw_body=b, content_type=ct)
     check("访客上传被拒", st == 403, "http=%s body=%s" % (st, body[:56].replace("\n", " ")))
 
-    st, body, ms = req(args.base, LESSON_PROBE)
-    leaked = LEAK_TOKEN in body
-    # 两种「没泄漏」都算通过：走前端构建包时返回 SPA 外壳(200，无课件正文)；
-    # 直连后端时该路径根本不存在(404)。只要不含课件正文即可。
-    check("课件未泄漏", (not leaked) and st in (200, 404),
-          "http=%s %d B 含 %s=%s（200=SPA外壳 / 404=未挂载，均为正常）" % (
-              st, len(body.encode("utf-8", "replace")), LEAK_TOKEN, leaked))
+    leaks = []
+    for probe in LESSON_PROBES:
+        st, body, ms = req(args.base, probe)
+        hit = [w for w in LEAK_TOKENS if w in body]
+        # 两种「没泄漏」都算通过：走前端构建包时返回 SPA 外壳(200，无课件正文)；
+        # 直连后端时该路径根本不存在(404)。只要不含课件正文即可。
+        if hit or st not in (200, 404):
+            leaks.append("%s http=%s 命中=%s" % (probe, st, hit))
+    check("课件未泄漏(%d 个探针)" % len(LESSON_PROBES), not leaks,
+          "全部只拿到 SPA 外壳/404，无课件正文" if not leaks else "；".join(leaks))
 
     npass = sum(1 for r in rows if r[1] == "PASS")
     print("-" * 64)
