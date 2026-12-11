@@ -122,8 +122,8 @@ if (Test-Path $lockF) {
 Set-Content -Path $lockF -Value (Get-Date -Format 's') -Encoding UTF8
 
 Line '---- 看门狗开始 ----'
-$st = @{ bad = 0; bad_local = 0; last_tunnel = 0; url = '' }
-if (Test-Path $stateF) { try { $o = (Get-Content $stateF -Raw -Encoding UTF8) | ConvertFrom-Json; $st.bad = [int]$o.bad; $st.bad_local = [int]$o.bad_local; $st.last_tunnel = [long]$o.last_tunnel; $st.url = [string]$o.url } catch { } }
+$st = @{ bad = 0; bad_local = 0; last_tunnel = 0; url = ''; chats = -1; chats_day = '' }
+if (Test-Path $stateF) { try { $o = (Get-Content $stateF -Raw -Encoding UTF8) | ConvertFrom-Json; $st.bad = [int]$o.bad; $st.bad_local = [int]$o.bad_local; $st.last_tunnel = [long]$o.last_tunnel; $st.url = [string]$o.url; $st.chats = [int]$o.chats; $st.chats_day = [string]$o.chats_day } catch { } }
 
 $r = PortUp 6379
 $b = PortUp 8010
@@ -156,6 +156,15 @@ if (-not $st.url) { Line 'demo.json 无 url，跳过公网探测'; Save-State $s
 $p = Test-Public $st.url
 if ($p.state -eq 'ok') {
   Line ("公网在线 chunks={0} 已用问答={1} redis={2}（走 {3}）" -f $p.data.chunks, $p.data.demo_chats, $p.data.ocr_status.redis.state, $p.via)
+  # 配额单调性不变量：同一自然日内 INCR 只能不减。
+  # 12-11 曾出现 13 -> 9 的回退，当时只能猜；现在自己会报警。
+  $nowChats = [int]$p.data.demo_chats
+  $nowDay = [string]$p.data.demo_day
+  if ($st.chats_day -eq $nowDay -and [int]$st.chats -ge 0 -and $nowChats -lt [int]$st.chats) {
+    Line ("配额回退！{0} -> {1}（同日 {2}，INCR 应单调不降，查 Redis 键/TTL/实例）" -f [int]$st.chats, $nowChats, $nowDay)
+  }
+  $st.chats = $nowChats
+  $st.chats_day = $nowDay
   $st.bad = 0; $st.bad_local = 0
 } elseif ($p.state -eq 'dns') {
   Line ("服务其实是活的：系统侧解析失败（{0}），但公共 DNS 解析到 {1} 后 curl --resolve 拿到 200" -f $p.msg, $p.via)
