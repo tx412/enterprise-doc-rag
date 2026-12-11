@@ -177,7 +177,7 @@ if (-not $url) { Log '隧道未拿到 URL，docs/demo.json 写空串（页面显
 if ($url) { Invoke-SelfCheck $url -WithChat }
 
 # ---- 7. 写 docs/demo.json ----
-$note = '只读演示：不支持上传、每日限 300 问（缓存命中不计额度）；隧道地址每次重启会变，本文件由 publish_demo.ps1 自动维护'
+$note = '只读演示：不支持上传；问答按自然日限 300 问（Redis 计数，重启不清零，缓存命中不计额度）；隧道地址每次重启会变，本文件由 publish_demo.ps1 自动维护'
 $json = @"
 {
   "url": "$url",

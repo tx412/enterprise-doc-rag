@@ -32,6 +32,7 @@ REDIS_PREFIX = os.environ.get("RAG_REDIS_PREFIX", "rag")
 OCR_TTL = int(os.environ.get("RAG_REDIS_OCR_TTL", "0"))          # 0 = 不过期
 ANSWER_TTL = int(os.environ.get("RAG_REDIS_ANSWER_TTL", "3600"))  # 答案要跟模型走，必须过期
 STATS_TTL = int(os.environ.get("RAG_REDIS_STATS_TTL", "86400"))
+DAY_TTL = int(os.environ.get("RAG_REDIS_DAY_TTL", "93600"))  # 演示额度按天：26 小时缓冲，避免跨月时区抖动
 REDIS_TIMEOUT = float(os.environ.get("RAG_REDIS_TIMEOUT", "0.25"))
 PROBE_INTERVAL = float(os.environ.get("RAG_REDIS_PROBE", "30"))
 L1_MAX = int(os.environ.get("RAG_CACHE_L1_MAX", "512"))
@@ -93,7 +94,8 @@ class CacheStore(object):
         self._lock = threading.Lock()
         self.ns = {"page": REDIS_PREFIX + ":ocr:", "ans": REDIS_PREFIX + ":ans:",
                    "counters": REDIS_PREFIX + ":counters", "timing": REDIS_PREFIX + ":timing",
-                   "state": REDIS_PREFIX + ":state"}
+                   "state": REDIS_PREFIX + ":state",
+                    "demo": REDIS_PREFIX + ":demo_chats:"}
         self._local_counters = {"hits": 0, "misses": 0, "saved_ms": 0.0, "fetch_ms": 0.0,
                                 "ans_hits": 0, "ans_misses": 0, "ans_saved_ms": 0.0,
                                 "ans_l1": 0, "ans_l2": 0}
@@ -209,6 +211,35 @@ class CacheStore(object):
         except Exception as e:
             self._fail(e, "ans_put")
             return False
+
+    # ── 按天计数（公网演示额度）：重启/多进程都要仍然算数 ────────────────
+    def day_incr(self, day, ttl_s=None):
+        """给 demo_chats:{day} 原子 +1 并返回新值；Redis 不可用返回 None，调用方自行退回进程内计数。"""
+        c = self.client()
+        if c is None:
+            return None
+        key = self.ns["demo"] + day
+        try:
+            n = int(c.incr(key))
+            if n == 1:
+                # 只在当天首次写入时设 TTL。EXPIRE 的 NX 选项要 Redis>=7，这里靠 incr 返回值判首写，兼容 5.x
+                c.expire(key, ttl_s or DAY_TTL)
+            return n
+        except Exception as e:
+            self._fail(e, "day_incr")
+            return None
+
+    def day_peek(self, day):
+        """只读当天计数，不占用额度。"""
+        c = self.client()
+        if c is None:
+            return None
+        try:
+            raw = c.get(self.ns["demo"] + day)
+            return int(raw) if raw is not None else 0
+        except Exception as e:
+            self._fail(e, "day_peek")
+            return None
 
     # ── 计数器：跨进程聚合，不再各算各的 ────────────────────────────
     def counters_reset(self):
@@ -332,6 +363,12 @@ class CacheStore(object):
 
     async def acounters_read(self):
         return await self._ao(self.counters_read)
+
+    async def aday_incr(self, day, ttl_s=None):
+        return await self._ao(self.day_incr, day, ttl_s)
+
+    async def aday_peek(self, day):
+        return await self._ao(self.day_peek, day)
 
     async def acounters_add(self, field, delta):
         return await self._ao(self.counters_add, field, delta)

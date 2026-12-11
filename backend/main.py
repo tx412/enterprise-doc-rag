@@ -17,6 +17,7 @@ import re
 import tempfile
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -1000,7 +1001,8 @@ def _build_suggestions(headings: list[dict]) -> dict:
     return {"source": source, "items": items}
 
 
-async def _ingest_document(filename: str, raw: bytes, chunk_size: str = "auto") -> dict:
+async def _ingest_document(filename: str, raw: bytes, chunk_size: str = "auto",
+                       collection: str = None) -> dict:
     """解析 -> 切块 -> 建索引 -> 切 _state 的唯一入口。
 
     公开演示实例（RAG_PUBLIC_DEMO=on）封了 /api/upload，而向量库又是内存 Chroma（重启即空），
@@ -1027,7 +1029,10 @@ async def _ingest_document(filename: str, raw: bytes, chunk_size: str = "auto") 
     if not chunks:                    # 扫描件在没有 OCR 的情况下会解析出 0 字，以前是直接把空列表塞给 Chroma
         raise HTTPException(status_code=400,
                             detail="文档里没解析到可检索的文字：可能是纯图片 PDF，OCR 也没能补上")
-    collection = "doc-" + uuid.uuid4().hex[:12]
+    # 默认每次新建随机 collection：换文档即换键，旧答案自然作废（不会把 A 库的答案给 B 库）。
+    # 例外是演示预置语料 —— 它会传一个内容哈希派生的稳定名，否则进程一重启键就变，
+    # Redis 里存着的答案缓存全部作废（实测重启后旧问退回 2,667.5 ms 冷算）。
+    collection = collection or ("doc-" + uuid.uuid4().hex[:12])
     # 两个上传同时改 _state / 同时删对方刚建的 collection 会留下孤儿索引，所以索引切换单飞。
     async with _INDEX_LOCK:
         if ASYNC_ENABLED:
@@ -1051,7 +1056,7 @@ async def _ingest_document(filename: str, raw: bytes, chunk_size: str = "auto") 
     _state["pages"] = len(docs) if filename.lower().endswith(".pdf") else None
     _state["ocr"] = dict(ocr_stats) if fmt == "pdf" else None
     _state["headings"] = _extract_headings(docs)
-    return {"filename": filename, "chunks": len(chunks), "pages": _state["pages"],
+    return {"filename": filename, "collection": collection, "chunks": len(chunks), "pages": _state["pages"],
             "format": fmt, "chunk_size": size, "chunk_mode": mode,
             "chunk_note": CHUNK_SIZE_NOTE_BY_FORMAT[fmt],
             "ocr": _state["ocr"], "ocr_status": await _ocr_status_a(),
@@ -1211,6 +1216,43 @@ MAX_CHATS = int(os.environ.get("RAG_MAX_CHATS", "3"))
 PUBLIC_DEMO = os.environ.get("RAG_PUBLIC_DEMO", "off").strip().lower() != "off"
 DEMO_CHAT_CAP = int(os.environ.get("RAG_DEMO_CHAT_CAP", "300"))
 _demo_chats = 0
+_demo_day = ""           # 进程内兜底用的日期串（仅 Redis 不可用时参与判断）
+DEMO_TZ_OFFSET_H = 8     # 额度按「东八区的一天」重置，与部署者作息一致
+
+
+def _demo_today() -> str:
+    """当天日期串（Asia/Shanghai），同时作为 Redis 计数键的一部分。"""
+    return (datetime.now(timezone.utc) + timedelta(hours=DEMO_TZ_OFFSET_H)).strftime("%Y-%m-%d")
+
+
+async def _demo_take_slot() -> int:
+    """占用一次演示额度，返回当天累计次数。
+
+    为什么不能只靠进程变量：`_demo_chats` 重启即归零，而公网隧道地址每次重启都会变、
+    进程也可能被看门狗拉起 —— 等于「重启就白送 300 次」。Redis INCR 既是原子的（并发下
+    不会少计），又能跨重启/跨进程，key 里带日期所以天然按天重置。
+    Redis 不可用时退回进程内计数：宁可限得松一点，也不能因为限流器本身把服务打成 500。
+    """
+    global _demo_chats, _demo_day
+    day = _demo_today()
+    if _CACHE is not None:
+        n = await _CACHE.aday_incr(day)
+        if n is not None:
+            return n
+    if _demo_day != day:
+        _demo_day, _demo_chats = day, 0
+    _demo_chats += 1
+    return _demo_chats
+
+
+async def _demo_count_today() -> int:
+    """只读当天已用次数（health 用，不占额度）。"""
+    day = _demo_today()
+    if _CACHE is not None:
+        n = await _CACHE.aday_peek(day)
+        if n is not None:
+            return n
+    return _demo_chats if _demo_day == day else 0
 
 # 答案缓存：Redis 为主（跨进程共享、重启不丢），L1 只做进程内加速。
 # 键 = collection 名 + 改写后问题 + recall_k/top_k + 模型 + prompt 版本，
@@ -1365,9 +1407,14 @@ async def _preload_demo_corpus():
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
-        info = await _ingest_document(os.path.basename(path), raw)
+        # 稳定 collection 名 = 语料内容哈希：语料不变 -> 键不变 -> 答案缓存跨重启可复用；
+        # 语料一改 -> 哈希变 -> 旧缓存自动作废，不会拿旧答案回答新手册。
+        import hashlib
+        coll = "demo-" + hashlib.sha1(raw).hexdigest()[:12]
+        info = await _ingest_document(os.path.basename(path), raw, collection=coll)
         cost = time.perf_counter() - t0
-        DEMO_PRELOAD.update(status="ok", detail="%s chunks in %.1f s" % (info["chunks"], cost))
+        DEMO_PRELOAD.update(status="ok", detail="%s chunks in %.1f s" % (info["chunks"], cost),
+                            collection=info.get("collection"))
         print("[demo] 预置语料 %s：%s 块 / %s 字节，耗时 %.1f s"
               % (info["filename"], info["chunks"], len(raw), cost), flush=True)
     except Exception as e:
@@ -1464,7 +1511,6 @@ async def chat(req: ChatRequest):
     为什么缓存要在闸门外：并发闸限的是 torch 推理 + LLM 这类真活（MAX_CHATS=3）。
     一次缓存命中只是 0.06 ms 的 Redis GET，让它在门外排队纯属自残。
     """
-    global _demo_chats
     if ANSWER_CACHE and not req.no_cache and not req.history and _state["collection"]:
         t_cache = time.perf_counter()
         hit, tier = await _answer_cache_get(_answer_key(req.question, req))
@@ -1476,9 +1522,10 @@ async def chat(req: ChatRequest):
             out["queue_wait_ms"] = 0.0
             return out
     if PUBLIC_DEMO:
-        _demo_chats += 1
-        if _demo_chats > DEMO_CHAT_CAP:
-            raise HTTPException(status_code=429, detail=f"演示问答额度已用完（上限 {DEMO_CHAT_CAP} 次）。")
+        used = await _demo_take_slot()
+        if used > DEMO_CHAT_CAP:
+            raise HTTPException(status_code=429,
+                                detail=f"演示问答今日额度已用完（上限 {DEMO_CHAT_CAP} 次，次日 0 点重置）。")
     async with _admit() as wait_ms:
         out = await _chat_core(req)
     out["queue_wait_ms"] = round(wait_ms, 1)
@@ -1637,7 +1684,10 @@ async def health():
     return {
         "status": "ok",
         "demo": PUBLIC_DEMO,
-        "demo_chats": _demo_chats,
+        "demo_chats": await _demo_count_today(),
+        "demo_cap": DEMO_CHAT_CAP,
+        "demo_day": _demo_today(),
+        "demo_counter": ("redis" if _CACHE is not None else "memory"),
         "demo_preload": DEMO_PRELOAD,
         "loaded": _state["vectorstore"] is not None,
         "chunks": _state["chunks"],
