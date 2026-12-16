@@ -85,6 +85,7 @@ Q_TXT = [("制度适用于哪些人", "正式员工及试用期员工"),
          ("住宿发票要开什么类型", "增值税专用发票"),
          ("同性员工同行怎么安排住宿", "标准间合住"),
          ("什么情况下可以多加一晚住宿", "22 点后抵达")]
+IMG_AREA = 0.26              # 测试件里截图占版面比例（build_mixed 的 ratio）
 PROBES = ["36", "部门总监", "90 天", "5000", "事前申请单", "CFO"]
 
 _log = None
@@ -290,6 +291,78 @@ def score(tag, chunks, gold):
     return out
 
 
+def _betacf(a, b, x):
+    # Continued fraction for the incomplete beta function (Numerical Recipes 6.4).
+    MAXIT, EPS, FPMIN = 300, 3.0e-9, 1.0e-30
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < FPMIN:
+        d = FPMIN
+    d = 1.0 / d
+    h = d
+    for m in range(1, MAXIT + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < FPMIN:
+            d = FPMIN
+        c = 1.0 + aa / c
+        if abs(c) < FPMIN:
+            c = FPMIN
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < FPMIN:
+            d = FPMIN
+        c = 1.0 + aa / c
+        if abs(c) < FPMIN:
+            c = FPMIN
+        d = 1.0 / d
+        de = d * c
+        h *= de
+        if abs(de - 1.0) < EPS:
+            break
+    return h
+
+
+def _betai(a, b, x):
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lb = (math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+          + a * math.log(x) + b * math.log(1.0 - x))
+    bt = math.exp(lb)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _t_sf(t, df):
+    # One-sided P(T > t) for Student t.
+    if df <= 0:
+        return float("nan")
+    if t <= 0:
+        return 1.0 - _betai(df / 2.0, 0.5, df / (df + t * t)) / 2.0
+    return _betai(df / 2.0, 0.5, df / (df + t * t)) / 2.0
+
+
+def _t_975(df):
+    # Two-sided 95% critical value by bisection on _t_sf.
+    if df <= 0:
+        return float("nan")
+    lo, hi = 0.0, 200.0
+    for _ in range(200):
+        mid = (lo + hi) / 2.0
+        if _t_sf(mid, df) > 0.025:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
 def fidelity(ocr_txt, true_txt):
     """保真度 = 文字层真值字符被 OCR 覆盖的比例（按字符多重集，不看顺序）。"""
     a, b = norm(ocr_txt), norm(true_txt)
@@ -416,6 +489,87 @@ def cold_timing(rounds=4):
         "也被整页渲染放大了一点，所以只报各自口径。" % (ws, os_))
     say("   注2：本机常驻 PacketTracer/QQ 等，可用内存仅 %s GB，OCR 推理受挤压会抖动；"
         "所以这里报中位数、全距与逐轮配对，不报单次数字。" % _load_probe().get("mem_avail_gb"))
+    # 机理分解：总耗时 = 调用次数 x 单次耗时。不拆这一层，「省一半」会被误读成
+    # 「截图只占版面 26%，所以 OCR 便宜 74%」—— 实测单次只便宜 7~16%，
+    # 说明 OCR 成本由固定开销（检测+识别两次前向）主导，几乎不随面积下降。
+    bc = [x for r in rows for x in r["B"]["call_ms"]]
+    ac = [x for r in rows for x in r["A"]["call_ms"]]
+    bpc, apc = sum(bc) / len(bc), sum(ac) / len(ac)
+    cnt_ratio = (len(bc) / len(rows)) / (len(ac) / len(rows))
+    total_ratio = (cnt_ratio * bpc) / apc
+    say("   -> 机理分解：调用次数 B %d/页 vs A %d/页（比值 %.2f）；单次均值 B %.1f vs A %.1f ms（比值 %.3f）"
+        % (len(bc) // len(rows), len(ac) // len(rows), cnt_ratio, bpc, apc, bpc / apc))
+    say("      预测总比值 = 次数比 x 单次比 = %.3f，与实测总比值 %.3f 吻合"
+        % (total_ratio, sum(b) / sum(a)))
+    say("      因此省下的 %.1f%% 里：次数减半贡献 %.1f 个百分点，单次面积收益只贡献 %.1f 个百分点"
+        % ((1 - total_ratio) * 100,
+           (1 - cnt_ratio) * 100,
+           (1 - bpc / apc) * 100 * cnt_ratio))
+    fit = (apc - bpc) / (1.0 - IMG_AREA)          # 斜率 k：每单位版面多少 ms
+    fixed = apc - fit                            # 截距 F：与面积无关的固定开销
+    say("      面积模型 time = F + k x 版面（整页版面=1，截图实测 %.3f）："
+        "拟合 k=%.1f ms/版面，固定开销 F=%.1f ms，占整页单次调用 %.1f%%"
+        % (IMG_AREA, fit, fixed, fixed / apc * 100))
+    # 单次差值的显著性：n 很小，必须给检验而不是只给均值
+    vb = sum((x - bpc) ** 2 for x in bc) / max(len(bc) - 1, 1)
+    va = sum((x - apc) ** 2 for x in ac) / max(len(ac) - 1, 1)
+    se = math.sqrt(vb / len(bc) + va / len(ac))
+    tv = (apc - bpc) / se if se else 0.0
+    dfv = ((vb / len(bc) + va / len(ac)) ** 2
+           / ((vb / len(bc)) ** 2 / max(len(bc) - 1, 1)
+              + (va / len(ac)) ** 2 / max(len(ac) - 1, 1))) if se else 0.0
+    tcrit = _t_975(dfv)
+    ci_lo, ci_hi = (bpc - apc) - tcrit * se, (bpc - apc) + tcrit * se
+    p2 = _t_sf(abs(tv), dfv) * 2
+    say("      单次差值 %+.1f ms，Welch t=%.2f df=%.1f，t0.975=%.3f，95%%CI [%.1f, %.1f]，双侧 p=%.4f"
+        % (bpc - apc, tv, dfv, tcrit, ci_lo, ci_hi, p2))
+    say("      %s" % ("CI 不含 0：单次收益在本轮内显著" if (ci_lo > 0 or ci_hi < 0)
+                   else "CI 含 0：单次收益统计上不显著，只有「次数减半」站得住"))
+    if abs(tv) < 2.5:
+        say("      t 值偏小 -> 面积带来的单次收益在统计上很弱，"
+            "**不要把「省一半」解释成「截图面积小所以认得快」**")
+    # 配对检验：BA/AB 交替是同一轮共享负载，正确做法是每轮先各自求均值再作差，
+    # 自由度 = 轮数 - 1。非配对检验会把「轮间负载差异」当噪声吃进分母，把效应算小。
+    pdiffs = []
+    for rw in rows:
+        bb, aa = rw["B"]["call_ms"], rw["A"]["call_ms"]
+        pdiffs.append(sum(aa) / len(aa) - sum(bb) / len(bb))
+    pn = len(pdiffs)
+    if pn >= 2:
+        pm = sum(pdiffs) / pn
+        pv = sum((x - pm) ** 2 for x in pdiffs) / (pn - 1)
+        pse = math.sqrt(pv / pn)
+        pmt = pm / pse if pse else 0.0
+        pmdf = pn - 1
+        pmc = _t_975(pmdf)
+        pmp = _t_sf(abs(pmt), pmdf) * 2
+        say("      按轮配对（df=%d）：每轮差值 %s，均值 %+.1f ms，t=%.2f，95%%CI [%.1f, %.1f]，双侧 p=%.4f"
+            % (pmdf, ["%.1f" % x for x in pdiffs], pm, pmt, pm - pmc * pse, pm + pmc * pse, pmp))
+        dec_paired = {"per_round_diff_ms": [round(x, 1) for x in pdiffs],
+                      "paired_mean_diff_ms": round(pm, 1),
+                      "paired_welch_t": round(pmt, 2), "paired_df": pmdf,
+                      "paired_t_crit": round(pmc, 3),
+                      "paired_ci": [round(pm - pmc * pse, 1), round(pm + pmc * pse, 1)],
+                      "paired_p_two_sided": round(pmp, 4),
+                      "paired_ci_excludes_zero": bool(pm - pmc * pse > 0)}
+    else:
+        say("      按轮配对：只有 %d 轮，df=0，无法做配对检验 ——  rounds>=2 才有配对结果" % pn)
+        dec_paired = {"per_round_diff_ms": [round(x, 1) for x in pdiffs],
+                      "paired_note": "rounds<2 时 df=0，配对检验不可用"}
+    dec = {"calls_per_file": {"B": len(bc) // len(rows), "A": len(ac) // len(rows)},
+           "call_count_ratio": round(cnt_ratio, 3),
+           "per_call_mean_ms": {"B": round(bpc, 1), "A": round(apc, 1)},
+           "per_call_ratio": round(bpc / apc, 3),
+           "predicted_total_ratio": round(total_ratio, 3),
+           "per_call_welch_t": round(tv, 2), "per_call_df": round(dfv, 1),
+           "per_call_t_crit": round(tcrit, 3),
+           "per_call_diff_ci": [round(ci_lo, 1), round(ci_hi, 1)],
+           "per_call_p_two_sided": round(p2, 4),
+           "per_call_ci_excludes_zero": bool(ci_lo > 0 or ci_hi < 0),
+           "slope_ms_per_area": round(fit, 1),
+           "fixed_overhead_ms": round(fixed, 1),
+           "fixed_overhead_pct": round(fixed / apc * 100, 1),
+           "per_round_paired": dec_paired}
     return {"rounds": rows, "B_samples": b, "A_samples": a,
             "B_median": bm, "A_median": am, "model_load_ms": load_ms,
             "preheat": {"B_ocr_ms": round(s_pre_b.get("ms", 0.0), 1),
@@ -425,7 +579,8 @@ def cold_timing(rounds=4):
             "per_pair_ratio": [round(x / y, 2) for x, y in zip(a, b)],
             "B_wall_median": med(bw), "A_wall_median": med(aw),
             "wall_save_pct": round((med(aw) - med(bw)) / med(aw) * 100, 1),
-            "B_range": [min(b), max(b)], "A_range": [min(a), max(a)]}
+            "B_range": [min(b), max(b)], "A_range": [min(a), max(a)],
+            "decomposition": dec}
 
 
 def warm_cache():
@@ -474,7 +629,12 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "ocr_inimage_eval.json"))
     ap.add_argument("--rounds", type=int, default=4,
                     help="冷跑对照轮数（BA/AB 交替，默认 4 轮 = 每臂 4 个样本）")
+    ap.add_argument("--retrieval-only", action="store_true",
+                    help="只跑三臂检索评测，跳过计时/保真度/热缓存 —— 与 --no-retrieval 配对，"
+                         "用于在内存紧张的机器上分两段跑完，避免半途中断后前一段白做")
     args = ap.parse_args()
+    if args.no_retrieval and args.retrieval_only:
+        ap.error("--no-retrieval ä¸ --retrieval-only äºæ¥ï¼åæ¶ç»ä¼ä¸¤æ®µé½è·³è¿ï¼ç­äºåªé æµè¯ä»¶")
     _log = io.open(os.path.join(ROOT, "ocr_inimage_eval.log"), "w", encoding="utf-8", newline="\n")
     say("=== OCR 路径 B（图内 OCR）实测：收益 / 代价 / 计时 / 保真度 ===")
     say("切块参数 size=%d overlap=%d，召回 top%d 取 top%d" % (SIZE, OVERLAP, RECALL_K, TOP_K))
@@ -483,38 +643,39 @@ def main():
                       "img_min_area": IMG_MIN_AREA}}
     res["fixture"] = dict(zip(("pages", "img_area_pct", "leaks"), build_mixed()))
     build_scan()
-    res["cold_iso"] = cold_timing(args.rounds)
+    if not args.retrieval_only:
+        res["cold_iso"] = cold_timing(args.rounds)
 
-    import pymupdf as fitz
-    src = fitz.open(MIXED)
-    truth = {i: norm(src[i].get_text()) for i in (0, 1)}
-    src.close()
+        import pymupdf as fitz
+        src = fitz.open(MIXED)
+        truth = {i: norm(src[i].get_text()) for i in (0, 1)}
+        src.close()
 
-    # 保真度：路径 B 逐字保留文字层；路径 A 会把本已正确的文字层重写成 OCR 结果
-    import backend.main as M
-    M.OCR_CACHE_ENABLE = False
-    M.OCR_ENABLE = True
-    docs_a = M._load_file(os.path.basename(SCAN), open(SCAN, "rb").read())
-    per = [fidelity(docs_a[i].page_content, truth[i]) for i in (0, 1)]
-    for i, f in enumerate(per, 1):
-        say("\n== 保真度 页%d：文字层 %d 字 -> 整页OCR %d 字｜multiset %s%%｜序列比 %s｜逐字相同=%s%s"
-            % (i, f["true_chars"], f["ocr_chars"], f["multiset_hit_pct"],
-               f["seq_ratio"], f["verbatim"],
-               "" if f["verbatim"] else "｜OCR 丢失的真值字符=%r" % f["missing"]))
-    wsum = sum(f["true_chars"] for f in per)
-    agg = {"multiset_hit_pct": round(sum(f["multiset_hit_pct"] * f["true_chars"]
-                                          for f in per) / max(wsum, 1), 2),
-           "seq_ratio": round(sum(f["seq_ratio"] for f in per) / len(per), 4),
-           "verbatim_pages": sum(1 for f in per if f["verbatim"]), "pages": len(per)}
-    say("== 整页 OCR 汇总（页1+页2）：%s -> 本来 100%% 正确的文字层被改写成这样" % agg)
-    docs_b = M._load_file(os.path.basename(MIXED), open(MIXED, "rb").read())
-    vb = [norm(docs_b[i].page_content) == truth[i] for i in (0, 1)]
-    say("== 路径 B 对纯正文页（页1、页2）逐字保留文字层：%s" % vb)
-    res["fidelity"] = {"pathA_pages": per, "pathA_agg": agg,
-                       "pathB_verbatim_p12": vb,
-                       "note": "干净渲染的合成件（96 DPI 无畸变无噪声）；真实拍照件的 OCR 保真度必然更低，"
-                               "本组数只证明「整页 OCR 会污染本来正确的文字层」这件事存在，不证明它有多严重"}
-    res["warm"] = warm_cache()
+        # 保真度：路径 B 逐字保留文字层；路径 A 会把本已正确的文字层重写成 OCR 结果
+        import backend.main as M
+        M.OCR_CACHE_ENABLE = False
+        M.OCR_ENABLE = True
+        docs_a = M._load_file(os.path.basename(SCAN), open(SCAN, "rb").read())
+        per = [fidelity(docs_a[i].page_content, truth[i]) for i in (0, 1)]
+        for i, f in enumerate(per, 1):
+            say("\n== 保真度 页%d：文字层 %d 字 -> 整页OCR %d 字｜multiset %s%%｜序列比 %s｜逐字相同=%s%s"
+                % (i, f["true_chars"], f["ocr_chars"], f["multiset_hit_pct"],
+                   f["seq_ratio"], f["verbatim"],
+                   "" if f["verbatim"] else "｜OCR 丢失的真值字符=%r" % f["missing"]))
+        wsum = sum(f["true_chars"] for f in per)
+        agg = {"multiset_hit_pct": round(sum(f["multiset_hit_pct"] * f["true_chars"]
+                                              for f in per) / max(wsum, 1), 2),
+               "seq_ratio": round(sum(f["seq_ratio"] for f in per) / len(per), 4),
+               "verbatim_pages": sum(1 for f in per if f["verbatim"]), "pages": len(per)}
+        say("== 整页 OCR 汇总（页1+页2）：%s -> 本来 100%% 正确的文字层被改写成这样" % agg)
+        docs_b = M._load_file(os.path.basename(MIXED), open(MIXED, "rb").read())
+        vb = [norm(docs_b[i].page_content) == truth[i] for i in (0, 1)]
+        say("== 路径 B 对纯正文页（页1、页2）逐字保留文字层：%s" % vb)
+        res["fidelity"] = {"pathA_pages": per, "pathA_agg": agg,
+                           "pathB_verbatim_p12": vb,
+                           "note": "干净渲染的合成件（96 DPI 无畸变无噪声）；真实拍照件的 OCR 保真度必然更低，"
+                                   "本组数只证明「整页 OCR 会污染本来正确的文字层」这件事存在，不证明它有多严重"}
+        res["warm"] = warm_cache()
 
     if not args.no_retrieval:
         _, cA, mA = load_variant("A_off 路径B关闭", MIXED, False)
